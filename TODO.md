@@ -1,0 +1,1 @@
+This project is a command-line, post-quantum cryptography analyser for network service security assessment. It connects to services and interrogates the TLS/SSL handshake for available protocols and ciphers. It then reports the risks as CRIT/HIGH/MED/LOW/SAFE for each component/algorithm and makes recommendations for replacement with modern post-quantum alternatives. 
