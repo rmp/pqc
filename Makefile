@@ -1,8 +1,9 @@
-PYTHON ?= python3
-VENV   := .venv
-BIN    := $(VENV)/bin
+PYTHON  ?= python3
+VENV    := .venv
+BIN     := $(VENV)/bin
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 
-.PHONY: build clean install dev test
+.PHONY: build clean install dev docker linux deb
 
 ## build     -- Package into a single portable executable (dist/pqc)
 build: $(BIN)/pyinstaller
@@ -25,3 +26,13 @@ $(VENV):
 
 $(BIN)/pyinstaller: $(VENV)
 	$(BIN)/pip install -e ".[build]"
+
+## docker    -- Build the Linux amd64 builder image
+docker:
+	docker build --platform linux/amd64 -t pqc-build .
+
+## linux     -- Produce dist/pqc-linux-amd64 via Docker
+linux: docker
+	mkdir -p dist
+	docker run --platform linux/amd64 --rm -v "$$(pwd)/dist:/out" pqc-build \
+		cp /build/dist/pqc /out/pqc-linux-amd64
