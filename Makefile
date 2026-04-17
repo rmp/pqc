@@ -36,3 +36,26 @@ linux: docker
 	mkdir -p dist
 	docker run --platform linux/amd64 --rm -v "$$(pwd)/dist:/out" pqc-build \
 		cp /build/dist/pqc /out/pqc-linux-amd64
+
+## deb       -- Build dist/pqc_<version>_amd64.deb via Docker
+deb: linux
+	docker run --platform linux/amd64 --rm -v "$$(pwd)/dist:/out" pqc-build sh -c '\
+		mkdir -p /tmp/pkg/usr/bin /tmp/pkg/DEBIAN \
+		&& cp /build/dist/pqc /tmp/pkg/usr/bin/pqc \
+		&& printf "\
+Package: pqc\n\
+Version: $(VERSION)\n\
+Architecture: amd64\n\
+Section: utils\n\
+Priority: optional\n\
+Depends: libc6\n\
+Installed-Size: $(shell echo $$((13 * 1024)))\n\
+Maintainer: pqc contributors\n\
+Homepage: https://github.com/rmp/pqc\n\
+Description: Post-quantum cryptography analyzer for TLS/SSL services\n\
+ Connects to network services, interrogates the TLS handshake, and\n\
+ reports risk levels (CRIT/HIGH/MED/LOW/SAFE) for each cryptographic\n\
+ component with recommendations for NIST post-quantum alternatives\n\
+ (ML-KEM, ML-DSA, SLH-DSA).\n" > /tmp/pkg/DEBIAN/control \
+		&& dpkg-deb --root-owner-group --build /tmp/pkg \
+		   /out/pqc_$(VERSION)_amd64.deb'
