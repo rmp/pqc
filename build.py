@@ -46,12 +46,17 @@ def clean() -> None:
 def build() -> None:
     _ensure_pyinstaller()
 
+    is_mac = platform.system() == "Darwin"
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--onefile",
         "--name", NAME,
         "--clean",
         "--noconfirm",
+        "--strip",
+        "--optimize", "2",
+        # UPX decompression + macOS codesign don't mix; skip it on macOS
+        *(["--noupx"] if is_mac else []),
         str(ENTRY),
     ]
 
