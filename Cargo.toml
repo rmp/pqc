@@ -1,0 +1,27 @@
+[package]
+name = "pqc"
+version = "0.1.0"
+edition = "2021"
+description = "Post-Quantum Cryptography analyzer for TLS/SSL services"
+
+[[bin]]
+name = "pqc"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# vendored compiles OpenSSL from source — portable binary, no system headers needed.
+# Remove the feature flag if you prefer to link against the system OpenSSL.
+openssl = { version = "0.10", features = ["vendored"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["consoleapi", "handleapi", "processenv", "winbase", "wincon"] }
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = true
+codegen-units = 1
