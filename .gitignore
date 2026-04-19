@@ -7,3 +7,4 @@ build/
 *.egg
 .eggs/
 *.spec
+target/
