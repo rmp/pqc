@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Post-Quantum Cryptography analyzer for TLS/SSL services"
 
+[lib]
+name = "pqc"
+path = "src/lib.rs"
+
 [[bin]]
 name = "pqc"
 path = "src/main.rs"

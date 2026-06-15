@@ -358,3 +358,359 @@ pub fn report_json(analysis: &Analysis) -> String {
 pub fn report_json_multi(analyses: &[Analysis]) -> String {
     serde_json::to_string_pretty(analyses).expect("serialization cannot fail")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ComponentRisk, RiskAssessment};
+
+    fn make_analysis(
+        host: &str,
+        port: u16,
+        overall: Option<Risk>,
+        protocols: Vec<ProtocolRisk>,
+        cipher_analyses: Vec<CipherAnalysis>,
+        cert_analysis: Option<CertAnalysis>,
+        recommendations: Vec<RiskAssessment>,
+    ) -> Analysis {
+        Analysis {
+            host: host.to_string(),
+            port,
+            scan_time: "2024-01-01 00:00:00 UTC".to_string(),
+            protocols,
+            cipher_analyses,
+            cert_analysis,
+            recommendations,
+            overall_risk: overall,
+        }
+    }
+
+    fn make_component(
+        component: &'static str,
+        value: &str,
+        level: Risk,
+        reason: &'static str,
+    ) -> ComponentRisk {
+        ComponentRisk {
+            component,
+            value: value.to_string(),
+            assessment: RiskAssessment {
+                level,
+                reason,
+                recommendation: None,
+            },
+        }
+    }
+
+    fn make_cipher_analysis(name: &str, protocol: &str, bits: u32, is_negotiated: bool) -> CipherAnalysis {
+        CipherAnalysis {
+            name: name.to_string(),
+            protocol: protocol.to_string(),
+            bits,
+            key_exchange: make_component("Key Exchange", "ECDHE", Risk::Crit, "test"),
+            authentication: make_component("Authentication", "RSA", Risk::Crit, "test"),
+            encryption: make_component("Encryption", "AES-256", Risk::Safe, "test"),
+            mac: make_component("MAC/Hash", "AEAD", Risk::Safe, "test"),
+            is_negotiated,
+        }
+    }
+
+    // -- report_text --
+
+    #[test]
+    fn text_report_contains_header() {
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], vec![], None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("pqc - Post-Quantum Cryptography Analyzer"));
+        assert!(text.contains("example.com:443"));
+    }
+
+    #[test]
+    fn text_report_connection_failed() {
+        let a = make_analysis("dead.host", 443, None, vec![], vec![], None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("CONNECTION FAILED"));
+        assert!(text.contains("Could not establish any TLS connection"));
+    }
+
+    #[test]
+    fn text_report_no_color() {
+        let protos = vec![ProtocolRisk {
+            protocol: "TLSv1.3".to_string(),
+            supported: true,
+            assessment: Some(RiskAssessment {
+                level: Risk::Safe,
+                reason: "Current best protocol",
+                recommendation: None,
+            }),
+        }];
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), protos, ciphers, None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(!text.contains("\x1b["), "no-color output should have no ANSI escapes");
+    }
+
+    #[test]
+    fn text_report_with_color() {
+        let protos = vec![ProtocolRisk {
+            protocol: "TLSv1.3".to_string(),
+            supported: true,
+            assessment: Some(RiskAssessment {
+                level: Risk::Safe,
+                reason: "Current best protocol",
+                recommendation: None,
+            }),
+        }];
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), protos, ciphers, None, vec![]);
+        let text = report_text(&a, Some(true));
+        assert!(text.contains("\x1b["), "color output should have ANSI escapes");
+    }
+
+    #[test]
+    fn text_report_protocols_section() {
+        let protos = vec![
+            ProtocolRisk {
+                protocol: "TLSv1.3".to_string(),
+                supported: true,
+                assessment: Some(RiskAssessment {
+                    level: Risk::Safe,
+                    reason: "Current best protocol",
+                    recommendation: None,
+                }),
+            },
+            ProtocolRisk {
+                protocol: "TLSv1.2".to_string(),
+                supported: false,
+                assessment: None,
+            },
+        ];
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Safe), protos, ciphers, None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("PROTOCOLS"));
+        assert!(text.contains("TLSv1.3"));
+        assert!(text.contains("supported"));
+        assert!(text.contains("not offered"));
+    }
+
+    #[test]
+    fn text_report_cipher_negotiated_marker() {
+        let ciphers = vec![
+            make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true),
+            make_cipher_analysis("ECDHE-RSA-AES128-SHA256", "TLSv1.2", 128, false),
+        ];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], ciphers, None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("[negotiated]"));
+    }
+
+    #[test]
+    fn text_report_certificate_section() {
+        let cert = CertAnalysis {
+            subject: "CN=example.com".to_string(),
+            issuer: "CN=Test CA".to_string(),
+            not_before: "2024-01-01T00:00:00Z".to_string(),
+            not_after: "2025-01-01T00:00:00Z".to_string(),
+            san: vec!["example.com".to_string(), "*.example.com".to_string()],
+            key_risk: make_component("Public Key", "RSA 2048-bit", Risk::Crit, "quantum-vulnerable"),
+            sig_risk: make_component("Signature", "sha256WithRSA", Risk::Crit, "quantum-vulnerable"),
+        };
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], ciphers, Some(cert), vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("CERTIFICATE"));
+        assert!(text.contains("CN=example.com"));
+        assert!(text.contains("CN=Test CA"));
+    }
+
+    #[test]
+    fn text_report_many_sans_truncated() {
+        let sans: Vec<String> = (0..10).map(|i| format!("host{}.example.com", i)).collect();
+        let cert = CertAnalysis {
+            subject: "CN=example.com".to_string(),
+            issuer: "CN=CA".to_string(),
+            not_before: "2024-01-01T00:00:00Z".to_string(),
+            not_after: "2025-01-01T00:00:00Z".to_string(),
+            san: sans,
+            key_risk: make_component("Public Key", "RSA 2048", Risk::Crit, "test"),
+            sig_risk: make_component("Signature", "sha256WithRSA", Risk::Crit, "test"),
+        };
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], ciphers, Some(cert), vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("and 5 more"));
+    }
+
+    #[test]
+    fn text_report_recommendations_section() {
+        let recs = vec![RiskAssessment {
+            level: Risk::Crit,
+            reason: "test",
+            recommendation: Some("Use PQC algorithms"),
+        }];
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], ciphers, None, recs);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("RECOMMENDATIONS"));
+        assert!(text.contains("Use PQC algorithms"));
+    }
+
+    #[test]
+    fn text_report_empty_recommendations() {
+        let protos = vec![ProtocolRisk {
+            protocol: "TLSv1.3".to_string(),
+            supported: true,
+            assessment: Some(RiskAssessment {
+                level: Risk::Safe,
+                reason: "best",
+                recommendation: None,
+            }),
+        }];
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Safe), protos, ciphers, None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("No recommendations"));
+    }
+
+    #[test]
+    fn text_report_risk_summary() {
+        let protos = vec![ProtocolRisk {
+            protocol: "TLSv1.3".to_string(),
+            supported: true,
+            assessment: Some(RiskAssessment {
+                level: Risk::Safe,
+                reason: "best",
+                recommendation: None,
+            }),
+        }];
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Safe), protos, ciphers, None, vec![]);
+        let text = report_text(&a, Some(false));
+        assert!(text.contains("RISK SUMMARY"));
+    }
+
+    // -- report_json --
+
+    #[test]
+    fn json_report_valid() {
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], vec![], None, vec![]);
+        let json_str = report_json(&a);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["host"], "example.com");
+        assert_eq!(parsed["port"], 443);
+        assert_eq!(parsed["overall_risk"], "CRIT");
+    }
+
+    #[test]
+    fn json_report_null_overall_risk() {
+        let a = make_analysis("example.com", 443, None, vec![], vec![], None, vec![]);
+        let json_str = report_json(&a);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert!(parsed["overall_risk"].is_null());
+    }
+
+    #[test]
+    fn json_report_ciphers_present() {
+        let ciphers = vec![make_cipher_analysis("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256, true)];
+        let a = make_analysis("example.com", 443, Some(Risk::Crit), vec![], ciphers, None, vec![]);
+        let json_str = report_json(&a);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let cas = parsed["cipher_analyses"].as_array().unwrap();
+        assert_eq!(cas.len(), 1);
+        assert_eq!(cas[0]["name"], "TLS_AES_256_GCM_SHA384");
+        assert!(cas[0]["is_negotiated"].as_bool().unwrap());
+    }
+
+    // -- report_json_multi --
+
+    #[test]
+    fn json_multi_report_valid_array() {
+        let a1 = make_analysis("host1.com", 443, Some(Risk::Safe), vec![], vec![], None, vec![]);
+        let a2 = make_analysis("host2.com", 8443, Some(Risk::Crit), vec![], vec![], None, vec![]);
+        let json_str = report_json_multi(&[a1, a2]);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["host"], "host1.com");
+        assert_eq!(arr[1]["host"], "host2.com");
+    }
+
+    #[test]
+    fn json_multi_empty() {
+        let json_str = report_json_multi(&[]);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert!(parsed.as_array().unwrap().is_empty());
+    }
+
+    // -- Palette --
+
+    #[test]
+    fn palette_no_color_empty_escapes() {
+        let pal = Palette::new(false, false);
+        assert_eq!(pal.bold(), "");
+        assert_eq!(pal.dim(), "");
+        assert_eq!(pal.reset(), "");
+        assert_eq!(pal.risk_escape(Risk::Crit), "");
+    }
+
+    #[test]
+    fn palette_color_has_escapes() {
+        let pal = Palette::new(true, true);
+        assert!(!pal.bold().is_empty());
+        assert!(!pal.dim().is_empty());
+        assert!(!pal.reset().is_empty());
+        assert!(!pal.risk_escape(Risk::Crit).is_empty());
+    }
+
+    #[test]
+    fn palette_risk_tag_no_color() {
+        let pal = Palette::new(false, false);
+        let tag = pal.risk_tag(Risk::Crit);
+        assert!(tag.contains("CRIT"));
+        assert!(!tag.contains("\x1b["));
+    }
+
+    #[test]
+    fn palette_risk_icons_unicode() {
+        let pal = Palette::new(false, true);
+        assert_eq!(pal.risk_icon(Risk::Crit), "\u{2717}");
+        assert_eq!(pal.risk_icon(Risk::Safe), "\u{2713}");
+    }
+
+    #[test]
+    fn palette_risk_icons_ascii() {
+        let pal = Palette::new(false, false);
+        assert_eq!(pal.risk_icon(Risk::Crit), "X");
+        assert_eq!(pal.risk_icon(Risk::High), "!");
+        assert_eq!(pal.risk_icon(Risk::Med), "~");
+        assert_eq!(pal.risk_icon(Risk::Low), "o");
+        assert_eq!(pal.risk_icon(Risk::Safe), "V");
+    }
+
+    #[test]
+    fn palette_rule_unicode() {
+        let pal = Palette::new(false, true);
+        let rule = pal.rule(5);
+        assert_eq!(rule.chars().count(), 5);
+        assert!(rule.contains('\u{2500}'));
+    }
+
+    #[test]
+    fn palette_rule_ascii() {
+        let pal = Palette::new(false, false);
+        let rule = pal.rule(5);
+        assert_eq!(rule, "-----");
+    }
+
+    // -- risk_color --
+
+    #[test]
+    fn risk_color_all_variants() {
+        assert_eq!(risk_color(Risk::Crit), RED_BOLD);
+        assert_eq!(risk_color(Risk::High), RED);
+        assert_eq!(risk_color(Risk::Med), YELLOW);
+        assert_eq!(risk_color(Risk::Low), BLUE);
+        assert_eq!(risk_color(Risk::Safe), GREEN);
+    }
+}

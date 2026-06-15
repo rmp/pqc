@@ -397,3 +397,633 @@ pub fn analyze(scan_result: &ScanResult) -> Analysis {
         overall_risk,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // -----------------------------------------------------------------------
+    // extract_kex
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn kex_ecdhe_prefix() {
+        assert_eq!(extract_kex("ECDHE-RSA-AES128-GCM-SHA256"), "ECDHE");
+        assert_eq!(extract_kex("ECDHE_RSA_AES_128_GCM_SHA256"), "ECDHE");
+    }
+
+    #[test]
+    fn kex_dhe_prefix() {
+        assert_eq!(extract_kex("DHE-RSA-AES256-SHA256"), "DHE");
+        assert_eq!(extract_kex("DHE_RSA_AES_256_SHA256"), "DHE");
+        assert_eq!(extract_kex("EDH-RSA-DES-CBC3-SHA"), "DHE");
+    }
+
+    #[test]
+    fn kex_ecdh_prefix() {
+        assert_eq!(extract_kex("ECDH-ECDSA-AES128-SHA"), "ECDH");
+        assert_eq!(extract_kex("ECDH_ECDSA_AES_128_SHA"), "ECDH");
+    }
+
+    #[test]
+    fn kex_dh_prefix() {
+        assert_eq!(extract_kex("DH-RSA-AES256-SHA"), "DH");
+        assert_eq!(extract_kex("DH_RSA_AES_256_SHA"), "DH");
+    }
+
+    #[test]
+    fn kex_psk_prefix() {
+        assert_eq!(extract_kex("PSK-AES128-CBC-SHA"), "PSK");
+    }
+
+    #[test]
+    fn kex_srp_prefix() {
+        assert_eq!(extract_kex("SRP-RSA-AES-128-CBC-SHA"), "SRP");
+    }
+
+    #[test]
+    fn kex_tls13_default() {
+        assert_eq!(extract_kex("TLS_AES_256_GCM_SHA384"), "TLS1.3");
+        assert_eq!(extract_kex("TLS_CHACHA20_POLY1305_SHA256"), "TLS1.3");
+    }
+
+    #[test]
+    fn kex_tls13_mlkem() {
+        assert_eq!(extract_kex("TLS_MLKEM768_AES_256_GCM_SHA384"), "ML-KEM");
+        assert_eq!(extract_kex("TLS_ML_KEM_768"), "ML-KEM");
+    }
+
+    #[test]
+    fn kex_bare_cipher_defaults_rsa() {
+        assert_eq!(extract_kex("AES128-SHA"), "RSA");
+        assert_eq!(extract_kex("DES-CBC3-SHA"), "RSA");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_auth
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn auth_ecdhe_rsa() {
+        assert_eq!(extract_auth("ECDHE-RSA-AES128-GCM-SHA256"), "RSA");
+    }
+
+    #[test]
+    fn auth_ecdhe_ecdsa() {
+        assert_eq!(extract_auth("ECDHE-ECDSA-AES256-GCM-SHA384"), "ECDSA");
+    }
+
+    #[test]
+    fn auth_dhe_dss() {
+        assert_eq!(extract_auth("DHE-DSS-AES128-SHA"), "DSS");
+    }
+
+    #[test]
+    fn auth_anull() {
+        assert_eq!(extract_auth("ECDHE-aNULL-AES128"), "NULL");
+        assert_eq!(extract_auth("ADH-aNULL-RC4"), "NULL");
+    }
+
+    #[test]
+    fn auth_tls13() {
+        assert_eq!(extract_auth("TLS_AES_256_GCM_SHA384"), "TLS1.3");
+    }
+
+    #[test]
+    fn auth_bare_defaults_rsa() {
+        assert_eq!(extract_auth("AES128-SHA"), "RSA");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_cipher
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cipher_chacha20() {
+        let (cipher, mode) = extract_cipher("ECDHE-RSA-CHACHA20-POLY1305", 256);
+        assert_eq!(cipher, "CHACHA20");
+        assert_eq!(mode, "POLY1305");
+    }
+
+    #[test]
+    fn cipher_aes256_gcm() {
+        let (cipher, mode) = extract_cipher("ECDHE-RSA-AES256-GCM-SHA384", 256);
+        assert_eq!(cipher, "AES-256");
+        assert_eq!(mode, "GCM");
+    }
+
+    #[test]
+    fn cipher_aes128_cbc() {
+        let (cipher, mode) = extract_cipher("ECDHE-RSA-AES128-SHA256", 128);
+        assert_eq!(cipher, "AES-128");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_aes128_gcm() {
+        let (cipher, mode) = extract_cipher("TLS_AES_128_GCM_SHA256", 128);
+        assert_eq!(cipher, "AES-128");
+        assert_eq!(mode, "GCM");
+    }
+
+    #[test]
+    fn cipher_aes256_ccm() {
+        let (cipher, mode) = extract_cipher("TLS_AES_256_CCM_SHA384", 256);
+        assert_eq!(cipher, "AES-256");
+        assert_eq!(mode, "CCM");
+    }
+
+    #[test]
+    fn cipher_3des() {
+        let (cipher, mode) = extract_cipher("DES-CBC3-SHA", 112);
+        assert_eq!(cipher, "3DES");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_des() {
+        let (cipher, mode) = extract_cipher("DES-CBC-SHA", 56);
+        assert_eq!(cipher, "DES");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_rc4() {
+        let (cipher, mode) = extract_cipher("RC4-SHA", 128);
+        assert_eq!(cipher, "RC4");
+        assert_eq!(mode, "STREAM");
+    }
+
+    #[test]
+    fn cipher_rc2() {
+        let (cipher, mode) = extract_cipher("EXP-RC2-CBC-MD5", 40);
+        assert_eq!(cipher, "RC2");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_idea() {
+        let (cipher, mode) = extract_cipher("IDEA-CBC-SHA", 128);
+        assert_eq!(cipher, "IDEA");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_seed() {
+        let (cipher, mode) = extract_cipher("SEED-SHA", 128);
+        assert_eq!(cipher, "SEED");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_camellia128() {
+        let (cipher, mode) = extract_cipher("CAMELLIA128-SHA", 128);
+        assert_eq!(cipher, "CAMELLIA-128");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_camellia256() {
+        let (cipher, mode) = extract_cipher("CAMELLIA256-SHA", 256);
+        assert_eq!(cipher, "CAMELLIA-256");
+        assert_eq!(mode, "CBC");
+    }
+
+    #[test]
+    fn cipher_aria128_gcm() {
+        let (cipher, mode) = extract_cipher("ARIA128-GCM-SHA256", 128);
+        assert_eq!(cipher, "ARIA-128");
+        assert_eq!(mode, "GCM");
+    }
+
+    #[test]
+    fn cipher_null_enc() {
+        let (cipher, mode) = extract_cipher("NULL-ENC-SHA256", 0);
+        assert_eq!(cipher, "NULL");
+        assert_eq!(mode, "NONE");
+    }
+
+    #[test]
+    fn cipher_tls_null() {
+        let (cipher, mode) = extract_cipher("TLS_NULL_WITH_NULL_NULL", 0);
+        assert_eq!(cipher, "NULL");
+        assert_eq!(mode, "NONE");
+    }
+
+    #[test]
+    fn cipher_unknown_returns_unknown() {
+        let (cipher, mode) = extract_cipher("TOTALLY_UNKNOWN_THING", 128);
+        assert_eq!(cipher, "UNKNOWN");
+        assert_eq!(mode, "UNKNOWN");
+    }
+
+    // -----------------------------------------------------------------------
+    // cipher_label
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cipher_label_aes_exact() {
+        assert_eq!(cipher_label("AES", 128), "AES-128");
+        assert_eq!(cipher_label("AES", 192), "AES-192");
+        assert_eq!(cipher_label("AES", 256), "AES-256");
+    }
+
+    #[test]
+    fn cipher_label_aes_fallback() {
+        assert_eq!(cipher_label("AES", 64), "AES-128");
+        assert_eq!(cipher_label("AES", 512), "AES-256");
+    }
+
+    #[test]
+    fn cipher_label_camellia() {
+        assert_eq!(cipher_label("CAMELLIA", 128), "CAMELLIA-128");
+        assert_eq!(cipher_label("CAMELLIA", 256), "CAMELLIA-256");
+        assert_eq!(cipher_label("CAMELLIA", 64), "CAMELLIA-128");
+        assert_eq!(cipher_label("CAMELLIA", 512), "CAMELLIA-256");
+    }
+
+    #[test]
+    fn cipher_label_aria() {
+        assert_eq!(cipher_label("ARIA", 128), "ARIA-128");
+        assert_eq!(cipher_label("ARIA", 256), "ARIA-256");
+    }
+
+    #[test]
+    fn cipher_label_unknown_prefix() {
+        assert_eq!(cipher_label("BLOWFISH", 128), "UNKNOWN");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_mac
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mac_poly1305() {
+        assert_eq!(extract_mac("ECDHE-RSA-CHACHA20-POLY1305"), "POLY1305");
+    }
+
+    #[test]
+    fn mac_aead_gcm() {
+        assert_eq!(extract_mac("ECDHE-RSA-AES256-GCM-SHA384"), "AEAD");
+    }
+
+    #[test]
+    fn mac_aead_ccm() {
+        assert_eq!(extract_mac("TLS_AES_128_CCM_SHA256"), "AEAD");
+    }
+
+    #[test]
+    fn mac_sha384_suffix() {
+        assert_eq!(extract_mac("ECDHE-RSA-AES256-SHA384"), "SHA384");
+    }
+
+    #[test]
+    fn mac_sha256_suffix() {
+        assert_eq!(extract_mac("ECDHE-RSA-AES128-SHA256"), "SHA256");
+    }
+
+    #[test]
+    fn mac_sha1_as_sha() {
+        assert_eq!(extract_mac("AES128-SHA"), "SHA1");
+        assert_eq!(extract_mac("DES-CBC3-SHA"), "SHA1");
+    }
+
+    #[test]
+    fn mac_md5() {
+        assert_eq!(extract_mac("DES-CBC-MD5"), "MD5");
+    }
+
+    #[test]
+    fn mac_sha512() {
+        assert_eq!(extract_mac("SOME-CIPHER-SHA512"), "SHA512");
+    }
+
+    #[test]
+    fn mac_unknown() {
+        assert_eq!(extract_mac("UNKNOWN-CIPHER"), "UNKNOWN");
+    }
+
+    // -----------------------------------------------------------------------
+    // analyze_cipher (integration of extraction + risk lookup)
+    // -----------------------------------------------------------------------
+
+    fn make_cipher(name: &str, protocol: &str, bits: u32) -> CipherInfo {
+        CipherInfo {
+            name: name.to_string(),
+            protocol: protocol.to_string(),
+            bits,
+        }
+    }
+
+    #[test]
+    fn analyze_cipher_tls13_aes256() {
+        let ci = make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256);
+        let ca = analyze_cipher(&ci, true);
+        assert!(ca.is_negotiated);
+        assert_eq!(ca.key_exchange.value, "TLS1.3");
+        assert_eq!(ca.key_exchange.assessment.level, Risk::Crit);
+        assert_eq!(ca.authentication.value, "TLS1.3");
+        assert_eq!(ca.encryption.value, "AES-256");
+        assert_eq!(ca.encryption.assessment.level, Risk::Safe);
+        assert_eq!(ca.mac.value, "AEAD");
+        assert_eq!(ca.mac.assessment.level, Risk::Safe);
+    }
+
+    #[test]
+    fn analyze_cipher_ecdhe_rsa_aes128_cbc() {
+        let ci = make_cipher("ECDHE-RSA-AES128-SHA256", "TLSv1.2", 128);
+        let ca = analyze_cipher(&ci, false);
+        assert!(!ca.is_negotiated);
+        assert_eq!(ca.key_exchange.value, "ECDHE");
+        assert_eq!(ca.key_exchange.assessment.level, Risk::Crit);
+        assert_eq!(ca.authentication.value, "RSA");
+        assert_eq!(ca.authentication.assessment.level, Risk::Crit);
+        assert_eq!(ca.encryption.value, "AES-128");
+        assert_eq!(ca.encryption.assessment.level, Risk::Med);
+        assert_eq!(ca.mac.value, "SHA256");
+        assert_eq!(ca.mac.assessment.level, Risk::Low);
+    }
+
+    #[test]
+    fn analyze_cipher_chacha20() {
+        let ci = make_cipher("ECDHE-ECDSA-CHACHA20-POLY1305", "TLSv1.2", 256);
+        let ca = analyze_cipher(&ci, false);
+        assert_eq!(ca.encryption.value, "CHACHA20");
+        assert_eq!(ca.encryption.assessment.level, Risk::Safe);
+        assert_eq!(ca.mac.value, "POLY1305");
+        assert_eq!(ca.mac.assessment.level, Risk::Safe);
+    }
+
+    #[test]
+    fn analyze_cipher_rc4() {
+        let ci = make_cipher("RC4-SHA", "SSLv3", 128);
+        let ca = analyze_cipher(&ci, false);
+        assert_eq!(ca.key_exchange.value, "RSA");
+        assert_eq!(ca.encryption.value, "RC4");
+        assert_eq!(ca.encryption.assessment.level, Risk::Crit);
+        assert_eq!(ca.mac.value, "SHA1");
+        assert_eq!(ca.mac.assessment.level, Risk::High);
+    }
+
+    #[test]
+    fn analyze_cipher_3des() {
+        let ci = make_cipher("DES-CBC3-SHA", "TLSv1", 112);
+        let ca = analyze_cipher(&ci, false);
+        assert_eq!(ca.encryption.value, "3DES");
+        assert_eq!(ca.encryption.assessment.level, Risk::High);
+    }
+
+    // -----------------------------------------------------------------------
+    // analyze_cert
+    // -----------------------------------------------------------------------
+
+    fn make_cert(sig_algorithm: &str, key_type: &str, key_size: u32) -> crate::models::CertInfo {
+        crate::models::CertInfo {
+            subject: "CN=test.com".to_string(),
+            issuer: "CN=Test CA".to_string(),
+            not_before: "2024-01-01T00:00:00Z".to_string(),
+            not_after: "2025-01-01T00:00:00Z".to_string(),
+            sig_algorithm: sig_algorithm.to_string(),
+            key_type: key_type.to_string(),
+            key_size,
+            san: vec!["test.com".to_string()],
+        }
+    }
+
+    #[test]
+    fn analyze_cert_rsa_sha256() {
+        let cert = make_cert("sha256WithRSAEncryption", "RSA", 2048);
+        let ca = analyze_cert(&cert);
+        assert_eq!(ca.key_risk.assessment.level, Risk::Crit);
+        assert_eq!(ca.sig_risk.assessment.level, Risk::Crit);
+        assert!(ca.key_risk.value.contains("RSA"));
+        assert!(ca.key_risk.value.contains("2048"));
+    }
+
+    #[test]
+    fn analyze_cert_ec_ecdsa() {
+        let cert = make_cert("ecdsa-with-SHA256", "EC", 256);
+        let ca = analyze_cert(&cert);
+        assert_eq!(ca.key_risk.assessment.level, Risk::Crit);
+        assert_eq!(ca.sig_risk.assessment.level, Risk::Crit);
+    }
+
+    #[test]
+    fn analyze_cert_pqc() {
+        let cert = make_cert("ml-dsa-65", "ML-DSA", 2048);
+        let ca = analyze_cert(&cert);
+        assert_eq!(ca.key_risk.assessment.level, Risk::Safe);
+        // sig falls through to UNKNOWN since ml-dsa-65 isn't in cert_sig_risk
+        assert_eq!(ca.sig_risk.assessment.level, Risk::Med);
+    }
+
+    #[test]
+    fn analyze_cert_unknown_rsa_sig_fallback() {
+        let cert = make_cert("rsaEncryption", "RSA", 4096);
+        let ca = analyze_cert(&cert);
+        assert_eq!(ca.sig_risk.assessment.level, Risk::Crit);
+    }
+
+    #[test]
+    fn analyze_cert_unknown_ec_sig_fallback() {
+        let cert = make_cert("ecPublicKey", "EC", 384);
+        let ca = analyze_cert(&cert);
+        assert_eq!(ca.sig_risk.assessment.level, Risk::Crit);
+    }
+
+    #[test]
+    fn analyze_cert_preserves_metadata() {
+        let cert = make_cert("sha256WithRSAEncryption", "RSA", 2048);
+        let ca = analyze_cert(&cert);
+        assert_eq!(ca.subject, "CN=test.com");
+        assert_eq!(ca.issuer, "CN=Test CA");
+        assert_eq!(ca.san, vec!["test.com"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // collect_recommendations
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn recommendations_deduped() {
+        let ci = make_cipher("ECDHE-RSA-AES128-SHA256", "TLSv1.2", 128);
+        let ca1 = analyze_cipher(&ci, true);
+        let ca2 = analyze_cipher(&ci, false);
+
+        let recs = collect_recommendations(&[], &[ca1, ca2], None);
+        let rec_texts: Vec<&str> = recs.iter().filter_map(|r| r.recommendation).collect();
+        let unique: HashSet<&str> = rec_texts.iter().copied().collect();
+        assert_eq!(rec_texts.len(), unique.len(), "recommendations should be unique");
+    }
+
+    #[test]
+    fn recommendations_sorted_by_severity() {
+        let ciphers = vec![
+            analyze_cipher(&make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256), true),
+            analyze_cipher(&make_cipher("RC4-SHA", "SSLv3", 128), false),
+        ];
+        let recs = collect_recommendations(&[], &ciphers, None);
+        for window in recs.windows(2) {
+            assert!(
+                window[0].level <= window[1].level,
+                "recommendations not sorted: {:?} > {:?}",
+                window[0].level,
+                window[1].level
+            );
+        }
+    }
+
+    #[test]
+    fn recommendations_empty_for_safe() {
+        let recs = collect_recommendations(&[], &[], None);
+        assert!(recs.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // analyze (full pipeline)
+    // -----------------------------------------------------------------------
+
+    fn make_scan_result(
+        host: &str,
+        port: u16,
+        protocols: HashMap<String, bool>,
+        negotiated: Option<CipherInfo>,
+        ciphers: Vec<CipherInfo>,
+        certificate: Option<crate::models::CertInfo>,
+    ) -> ScanResult {
+        ScanResult {
+            host: host.to_string(),
+            port,
+            protocols,
+            negotiated,
+            ciphers,
+            certificate,
+            errors: vec![],
+        }
+    }
+
+    #[test]
+    fn analyze_empty_scan() {
+        let sr = ScanResult::default();
+        let analysis = analyze(&sr);
+        assert!(analysis.protocols.is_empty());
+        assert!(analysis.cipher_analyses.is_empty());
+        assert!(analysis.cert_analysis.is_none());
+        assert!(analysis.overall_risk.is_none());
+        assert!(analysis.recommendations.is_empty());
+    }
+
+    #[test]
+    fn analyze_no_protocols_supported() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), false);
+        protocols.insert("TLSv1.2".to_string(), false);
+        let sr = make_scan_result("example.com", 443, protocols, None, vec![], None);
+        let analysis = analyze(&sr);
+        assert!(analysis.protocols.is_empty());
+    }
+
+    #[test]
+    fn analyze_tls13_only() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        protocols.insert("TLSv1.2".to_string(), false);
+        let neg = Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256));
+        let sr = make_scan_result("example.com", 443, protocols, neg, vec![], None);
+        let analysis = analyze(&sr);
+
+        assert!(!analysis.protocols.is_empty());
+        let tls13 = analysis.protocols.iter().find(|p| p.protocol == "TLSv1.3").unwrap();
+        assert!(tls13.supported);
+        assert_eq!(tls13.assessment.unwrap().level, Risk::Safe);
+
+        assert_eq!(analysis.cipher_analyses.len(), 1);
+        assert!(analysis.cipher_analyses[0].is_negotiated);
+        assert!(analysis.overall_risk.is_some());
+    }
+
+    #[test]
+    fn analyze_with_full_ciphers() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        protocols.insert("TLSv1.2".to_string(), true);
+        let neg = Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256));
+        let ciphers = vec![
+            make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256),
+            make_cipher("ECDHE-RSA-AES128-GCM-SHA256", "TLSv1.2", 128),
+        ];
+        let sr = make_scan_result("example.com", 443, protocols, neg, ciphers, None);
+        let analysis = analyze(&sr);
+
+        assert_eq!(analysis.cipher_analyses.len(), 2);
+        assert!(analysis.cipher_analyses[0].is_negotiated);
+        assert!(!analysis.cipher_analyses[1].is_negotiated);
+    }
+
+    #[test]
+    fn analyze_with_certificate() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        let neg = Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256));
+        let cert = Some(make_cert("sha256WithRSAEncryption", "RSA", 2048));
+        let sr = make_scan_result("example.com", 443, protocols, neg, vec![], cert);
+        let analysis = analyze(&sr);
+
+        assert!(analysis.cert_analysis.is_some());
+        let ca = analysis.cert_analysis.as_ref().unwrap();
+        assert_eq!(ca.key_risk.assessment.level, Risk::Crit);
+    }
+
+    #[test]
+    fn analyze_overall_risk_is_worst() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        protocols.insert("TLSv1".to_string(), true);
+        let neg = Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256));
+        let sr = make_scan_result("example.com", 443, protocols, neg, vec![], None);
+        let analysis = analyze(&sr);
+
+        assert_eq!(analysis.overall_risk, Some(Risk::Crit));
+    }
+
+    #[test]
+    fn analyze_host_and_port_preserved() {
+        let sr = make_scan_result("test.io", 8443, HashMap::new(), None, vec![], None);
+        let analysis = analyze(&sr);
+        assert_eq!(analysis.host, "test.io");
+        assert_eq!(analysis.port, 8443);
+    }
+
+    #[test]
+    fn analyze_deprecated_protocols_flagged() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        protocols.insert("TLSv1.2".to_string(), true);
+        protocols.insert("TLSv1.1".to_string(), true);
+        protocols.insert("TLSv1".to_string(), true);
+        let neg = Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256));
+        let sr = make_scan_result("example.com", 443, protocols, neg, vec![], None);
+        let analysis = analyze(&sr);
+
+        let tls11 = analysis.protocols.iter().find(|p| p.protocol == "TLSv1.1").unwrap();
+        assert_eq!(tls11.assessment.unwrap().level, Risk::High);
+
+        let tls10 = analysis.protocols.iter().find(|p| p.protocol == "TLSv1").unwrap();
+        assert_eq!(tls10.assessment.unwrap().level, Risk::High);
+    }
+
+    #[test]
+    fn analyze_unsupported_protocol_no_assessment() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        protocols.insert("TLSv1.2".to_string(), false);
+        let neg = Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256));
+        let sr = make_scan_result("example.com", 443, protocols, neg, vec![], None);
+        let analysis = analyze(&sr);
+
+        let tls12 = analysis.protocols.iter().find(|p| p.protocol == "TLSv1.2").unwrap();
+        assert!(!tls12.supported);
+        assert!(tls12.assessment.is_none());
+    }
+}

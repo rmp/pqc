@@ -94,6 +94,106 @@ fn parse_target(target: &str) -> Result<(String, u16), String> {
 // Entry point
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bare_hostname() {
+        let (host, port) = parse_target("example.com").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 443);
+    }
+
+    #[test]
+    fn parse_hostname_with_port() {
+        let (host, port) = parse_target("example.com:8443").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 8443);
+    }
+
+    #[test]
+    fn parse_ipv4() {
+        let (host, port) = parse_target("192.168.1.1").unwrap();
+        assert_eq!(host, "192.168.1.1");
+        assert_eq!(port, 443);
+    }
+
+    #[test]
+    fn parse_ipv4_with_port() {
+        let (host, port) = parse_target("192.168.1.1:8443").unwrap();
+        assert_eq!(host, "192.168.1.1");
+        assert_eq!(port, 8443);
+    }
+
+    #[test]
+    fn parse_ipv6_bare() {
+        let (host, port) = parse_target("[::1]").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 443);
+    }
+
+    #[test]
+    fn parse_ipv6_with_port() {
+        let (host, port) = parse_target("[::1]:8443").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8443);
+    }
+
+    #[test]
+    fn parse_ipv6_full() {
+        let (host, port) = parse_target("[2001:db8::1]:443").unwrap();
+        assert_eq!(host, "2001:db8::1");
+        assert_eq!(port, 443);
+    }
+
+    #[test]
+    fn parse_invalid_port_hostname() {
+        assert!(parse_target("example.com:notaport").is_err());
+    }
+
+    #[test]
+    fn parse_invalid_port_ipv6() {
+        assert!(parse_target("[::1]:notaport").is_err());
+    }
+
+    #[test]
+    fn parse_invalid_ipv6_no_close_bracket() {
+        assert!(parse_target("[::1").is_err());
+    }
+
+    #[test]
+    fn parse_port_1() {
+        let (_, port) = parse_target("host:1").unwrap();
+        assert_eq!(port, 1);
+    }
+
+    #[test]
+    fn parse_port_65535() {
+        let (_, port) = parse_target("host:65535").unwrap();
+        assert_eq!(port, 65535);
+    }
+
+    #[test]
+    fn parse_port_overflow() {
+        assert!(parse_target("host:99999").is_err());
+    }
+
+    #[test]
+    fn parse_subdomain() {
+        let (host, port) = parse_target("mail.example.co.uk").unwrap();
+        assert_eq!(host, "mail.example.co.uk");
+        assert_eq!(port, 443);
+    }
+
+    #[test]
+    fn parse_subdomain_with_port() {
+        let (host, port) = parse_target("mail.example.co.uk:587").unwrap();
+        assert_eq!(host, "mail.example.co.uk");
+        assert_eq!(port, 587);
+    }
+}
+
 fn main() {
     // On Windows, reconfigure stdout/stderr to UTF-8 if possible
     #[cfg(windows)]

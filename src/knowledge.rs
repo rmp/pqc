@@ -436,3 +436,301 @@ pub fn cert_key_risk(key_type: &str) -> RiskAssessment {
         _ => UNKNOWN,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- protocol_risk --
+
+    #[test]
+    fn protocol_sslv2_crit() {
+        let r = protocol_risk("SSLv2").unwrap();
+        assert_eq!(r.level, Risk::Crit);
+        assert!(r.recommendation.is_some());
+    }
+
+    #[test]
+    fn protocol_sslv3_crit() {
+        let r = protocol_risk("SSLv3").unwrap();
+        assert_eq!(r.level, Risk::Crit);
+    }
+
+    #[test]
+    fn protocol_tls10_high() {
+        let r = protocol_risk("TLSv1").unwrap();
+        assert_eq!(r.level, Risk::High);
+    }
+
+    #[test]
+    fn protocol_tls11_high() {
+        let r = protocol_risk("TLSv1.1").unwrap();
+        assert_eq!(r.level, Risk::High);
+    }
+
+    #[test]
+    fn protocol_tls12_low() {
+        let r = protocol_risk("TLSv1.2").unwrap();
+        assert_eq!(r.level, Risk::Low);
+    }
+
+    #[test]
+    fn protocol_tls13_safe() {
+        let r = protocol_risk("TLSv1.3").unwrap();
+        assert_eq!(r.level, Risk::Safe);
+        assert!(r.recommendation.is_none());
+    }
+
+    #[test]
+    fn protocol_unknown_none() {
+        assert!(protocol_risk("TLSv99").is_none());
+        assert!(protocol_risk("").is_none());
+    }
+
+    // -- kex_risk --
+
+    #[test]
+    fn kex_classical_all_crit() {
+        for name in &["RSA", "DH", "DHE", "ECDH", "ECDHE", "X25519", "X448"] {
+            let r = kex_risk(name);
+            assert_eq!(r.level, Risk::Crit, "kex {} should be CRIT", name);
+            assert!(r.recommendation.is_some());
+        }
+    }
+
+    #[test]
+    fn kex_psk_med() {
+        let r = kex_risk("PSK");
+        assert_eq!(r.level, Risk::Med);
+    }
+
+    #[test]
+    fn kex_pqc_safe() {
+        assert_eq!(kex_risk("ML-KEM").level, Risk::Safe);
+        assert_eq!(kex_risk("X25519MLKEM768").level, Risk::Safe);
+    }
+
+    #[test]
+    fn kex_unknown_returns_default() {
+        let r = kex_risk("SOMETHING_NEW");
+        assert_eq!(r.level, Risk::Med);
+    }
+
+    // -- auth_risk --
+
+    #[test]
+    fn auth_classical_all_crit() {
+        for name in &["RSA", "ECDSA", "DSS", "EdDSA", "NULL"] {
+            let r = auth_risk(name);
+            assert_eq!(r.level, Risk::Crit, "auth {} should be CRIT", name);
+        }
+    }
+
+    #[test]
+    fn auth_pqc_safe() {
+        assert_eq!(auth_risk("ML-DSA").level, Risk::Safe);
+        assert_eq!(auth_risk("SLH-DSA").level, Risk::Safe);
+        assert_eq!(auth_risk("FN-DSA").level, Risk::Safe);
+    }
+
+    #[test]
+    fn auth_unknown_med() {
+        assert_eq!(auth_risk("UNKNOWN_ALG").level, Risk::Med);
+    }
+
+    // -- cipher_risk --
+
+    #[test]
+    fn cipher_null_crit() {
+        assert_eq!(cipher_risk("NULL").level, Risk::Crit);
+    }
+
+    #[test]
+    fn cipher_des_crit() {
+        assert_eq!(cipher_risk("DES").level, Risk::Crit);
+    }
+
+    #[test]
+    fn cipher_3des_high() {
+        assert_eq!(cipher_risk("3DES").level, Risk::High);
+    }
+
+    #[test]
+    fn cipher_rc4_crit() {
+        assert_eq!(cipher_risk("RC4").level, Risk::Crit);
+    }
+
+    #[test]
+    fn cipher_rc2_crit() {
+        assert_eq!(cipher_risk("RC2").level, Risk::Crit);
+    }
+
+    #[test]
+    fn cipher_idea_high() {
+        assert_eq!(cipher_risk("IDEA").level, Risk::High);
+    }
+
+    #[test]
+    fn cipher_seed_med() {
+        assert_eq!(cipher_risk("SEED").level, Risk::Med);
+    }
+
+    #[test]
+    fn cipher_aes128_med() {
+        assert_eq!(cipher_risk("AES-128").level, Risk::Med);
+    }
+
+    #[test]
+    fn cipher_aes192_low() {
+        assert_eq!(cipher_risk("AES-192").level, Risk::Low);
+    }
+
+    #[test]
+    fn cipher_aes256_safe() {
+        assert_eq!(cipher_risk("AES-256").level, Risk::Safe);
+        assert!(cipher_risk("AES-256").recommendation.is_none());
+    }
+
+    #[test]
+    fn cipher_chacha20_safe() {
+        assert_eq!(cipher_risk("CHACHA20").level, Risk::Safe);
+    }
+
+    #[test]
+    fn cipher_camellia() {
+        assert_eq!(cipher_risk("CAMELLIA-128").level, Risk::Med);
+        assert_eq!(cipher_risk("CAMELLIA-256").level, Risk::Safe);
+    }
+
+    #[test]
+    fn cipher_aria() {
+        assert_eq!(cipher_risk("ARIA-128").level, Risk::Med);
+        assert_eq!(cipher_risk("ARIA-256").level, Risk::Safe);
+    }
+
+    // -- mode_risk --
+
+    #[test]
+    fn mode_aead_safe() {
+        assert_eq!(mode_risk("GCM").level, Risk::Safe);
+        assert_eq!(mode_risk("CCM").level, Risk::Safe);
+        assert_eq!(mode_risk("POLY1305").level, Risk::Safe);
+    }
+
+    #[test]
+    fn mode_cbc_med() {
+        assert_eq!(mode_risk("CBC").level, Risk::Med);
+    }
+
+    #[test]
+    fn mode_ecb_crit() {
+        assert_eq!(mode_risk("ECB").level, Risk::Crit);
+    }
+
+    #[test]
+    fn mode_cfb_med() {
+        assert_eq!(mode_risk("CFB").level, Risk::Med);
+    }
+
+    #[test]
+    fn mode_stream_high() {
+        assert_eq!(mode_risk("STREAM").level, Risk::High);
+    }
+
+    #[test]
+    fn mode_none_crit() {
+        assert_eq!(mode_risk("NONE").level, Risk::Crit);
+    }
+
+    // -- hash_risk --
+
+    #[test]
+    fn hash_md5_crit() {
+        assert_eq!(hash_risk("MD5").level, Risk::Crit);
+    }
+
+    #[test]
+    fn hash_sha1_high() {
+        assert_eq!(hash_risk("SHA1").level, Risk::High);
+    }
+
+    #[test]
+    fn hash_sha256_low() {
+        assert_eq!(hash_risk("SHA256").level, Risk::Low);
+    }
+
+    #[test]
+    fn hash_sha384_safe() {
+        assert_eq!(hash_risk("SHA384").level, Risk::Safe);
+    }
+
+    #[test]
+    fn hash_sha512_safe() {
+        assert_eq!(hash_risk("SHA512").level, Risk::Safe);
+    }
+
+    #[test]
+    fn hash_aead_safe() {
+        assert_eq!(hash_risk("AEAD").level, Risk::Safe);
+        assert_eq!(hash_risk("POLY1305").level, Risk::Safe);
+    }
+
+    // -- cert_sig_risk --
+
+    #[test]
+    fn cert_sig_rsa_all_crit() {
+        for alg in &[
+            "md5WithRSAEncryption",
+            "sha1WithRSAEncryption",
+            "sha256WithRSAEncryption",
+            "sha384WithRSAEncryption",
+            "sha512WithRSAEncryption",
+        ] {
+            let r = cert_sig_risk(alg).unwrap();
+            assert_eq!(r.level, Risk::Crit, "cert sig {} should be CRIT", alg);
+        }
+    }
+
+    #[test]
+    fn cert_sig_ecdsa_all_crit() {
+        for alg in &["ecdsa-with-SHA256", "ecdsa-with-SHA384", "ecdsa-with-SHA512"] {
+            let r = cert_sig_risk(alg).unwrap();
+            assert_eq!(r.level, Risk::Crit, "cert sig {} should be CRIT", alg);
+        }
+    }
+
+    #[test]
+    fn cert_sig_unknown_none() {
+        assert!(cert_sig_risk("ed25519").is_none());
+        assert!(cert_sig_risk("ml-dsa-65").is_none());
+    }
+
+    // -- cert_key_risk --
+
+    #[test]
+    fn cert_key_classical_crit() {
+        for kt in &["RSA", "EC", "DSA", "Ed25519", "Ed448"] {
+            let r = cert_key_risk(kt);
+            assert_eq!(r.level, Risk::Crit, "cert key {} should be CRIT", kt);
+        }
+    }
+
+    #[test]
+    fn cert_key_pqc_safe() {
+        assert_eq!(cert_key_risk("ML-DSA").level, Risk::Safe);
+        assert_eq!(cert_key_risk("SLH-DSA").level, Risk::Safe);
+    }
+
+    #[test]
+    fn cert_key_unknown_med() {
+        assert_eq!(cert_key_risk("QUANTUM_MAGIC").level, Risk::Med);
+    }
+
+    // -- UNKNOWN constant --
+
+    #[test]
+    fn unknown_is_med_with_no_recommendation() {
+        assert_eq!(UNKNOWN.level, Risk::Med);
+        assert!(UNKNOWN.recommendation.is_none());
+    }
+}
