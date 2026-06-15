@@ -1,6 +1,6 @@
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
-.PHONY: build clean install dev docker linux deb
+.PHONY: build clean install dev docker linux debg test coverage
 
 ## build     -- Compile release binary to dist/pqc (or dist/pqc.exe on Windows)
 build:
@@ -37,7 +37,7 @@ Priority: optional\n\
 Depends: \n\
 Installed-Size: $(shell echo $$((6 * 1024)))\n\
 Maintainer: pqc contributors\n\
-Homepage: https://github.com/rmp/pqc\n\
+Homepage: https://gitlab.lan/rmp/pqc\n\
 Description: Post-quantum cryptography analyzer for TLS/SSL services\n\
  Connects to network services, interrogates the TLS handshake, and\n\
  reports risk levels (CRIT/HIGH/MED/LOW/SAFE) for each cryptographic\n\
@@ -45,6 +45,21 @@ Description: Post-quantum cryptography analyzer for TLS/SSL services\n\
  (ML-KEM, ML-DSA, SLH-DSA).\n" > /tmp/pkg/DEBIAN/control \
 		&& dpkg-deb --root-owner-group --build /tmp/pkg \
 		   /out/pqc_$(VERSION)_amd64.deb'
+
+## test      -- Run all tests (unit + integration)
+test:
+	cargo test
+
+## cover   -- Generate HTML test coverage report via cargo-llvm-cov
+##              Requires: cargo install cargo-llvm-cov
+##              For Homebrew LLVM: brew install llvm
+##              For rustup LLVM:   rustup component add llvm-tools-preview
+cover:
+	$(eval LLVM_PREFIX := $(shell brew --prefix llvm 2>/dev/null))
+	$(if $(wildcard $(LLVM_PREFIX)/bin/llvm-cov), \
+		LLVM_COV=$(LLVM_PREFIX)/bin/llvm-cov LLVM_PROFDATA=$(LLVM_PREFIX)/bin/llvm-profdata cargo llvm-cov --html, \
+		cargo llvm-cov --html)
+	@echo "Coverage report: target/llvm-cov/html/index.html"
 
 ## install   -- Install pqc via cargo to ~/.cargo/bin
 install:
