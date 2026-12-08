@@ -1,17 +1,11 @@
-mod analyzer;
-mod knowledge;
-mod models;
-mod reporter;
-mod scanner;
-
 use std::process;
 use std::time::Duration;
 
 use clap::{ArgAction, Parser};
 
-use analyzer::analyze;
-use reporter::{report_json, report_json_multi, report_text};
-use scanner::{scan, ssl_backend_info};
+use pqc::analyzer::analyze;
+use pqc::reporter::{report_json, report_json_multi, report_text};
+use pqc::scanner::{scan, ssl_backend_info};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
