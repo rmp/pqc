@@ -332,7 +332,9 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "foreign-types",
  "openssl",
+ "openssl-sys",
  "serde",
  "serde_json",
  "winapi",

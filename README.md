@@ -1,154 +1,114 @@
 # pqc - Post-Quantum Cryptography Analyzer
 
-A command-line tool that assesses the quantum-computing vulnerability of TLS/SSL services. It connects to network services, interrogates the TLS handshake, and reports the risk level of each cryptographic component with recommendations for post-quantum alternatives.
+A command-line tool that assesses the quantum-computing vulnerability of TLS and SSH services. It connects to network services, completes real handshakes, and reports the risk level of each cryptographic component with recommendations for post-quantum alternatives.
+
+Every probe is an unauthenticated handshake: the tool never logs in and changes nothing on the target.
 
 ## Installation
 
 ### Prerequisites
 
-- **Python 3.10 or later** is required.
-- A working **pip** (bundled with Python on all platforms).
-- The `cryptography` package (installed automatically) requires OpenSSL headers at build time on some systems. Pre-built wheels are available for most platforms.
+- A **Rust toolchain** (stable, 2021 edition): install with [rustup](https://rustup.rs/), or `brew install rust` on macOS.
+- **perl** and **make**, used to compile the vendored OpenSSL. Both are present on macOS and most Linux systems; on Debian/Ubuntu: `sudo apt install build-essential perl`.
 
-### macOS
+OpenSSL is compiled from source and linked statically (the `vendored` feature in `Cargo.toml`), so no system OpenSSL headers are needed and the binary has no OpenSSL runtime dependency. The post-quantum checks need OpenSSL 3.5 or later, which the vendored build provides.
 
-Python 3.10+ is available via [Homebrew](https://brew.sh):
+### Build and install
 
 ```bash
-brew install python@3.13
+make build      # release binary in dist/pqc (dist/pqc.exe on Windows)
+make install    # or: cargo install --path .   -> ~/.cargo/bin/pqc
+make test       # unit and integration tests
+make clean
 ```
 
-Then install pqc:
+### Linux packages
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
-
-> **Note:** macOS system Python (3.9) is too old. Use Homebrew or [pyenv](https://github.com/pyenv/pyenv) for 3.10+.
-
-### Linux (Debian / Ubuntu)
-
-```bash
-sudo apt update
-sudo apt install python3 python3-venv python3-pip
-```
-
-If `python3 --version` reports < 3.10, install a newer version:
-
-```bash
-sudo apt install python3.12 python3.12-venv
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
-
-On RHEL / Fedora:
-
-```bash
-sudo dnf install python3 python3-pip
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
-
-If the `cryptography` package fails to build from source, install the system OpenSSL development headers:
-
-```bash
-# Debian/Ubuntu
-sudo apt install libssl-dev libffi-dev python3-dev
-
-# RHEL/Fedora
-sudo dnf install openssl-devel libffi-devel python3-devel
+make linux      # dist/pqc-linux-amd64, built in Docker
+make deb        # dist/pqc_<version>_amd64.deb
 ```
 
 ### Windows
 
-Install Python 3.10+ from [python.org](https://www.python.org/downloads/). During installation, check **"Add Python to PATH"**.
-
-Then open Command Prompt or PowerShell:
-
-```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -e .
-```
-
-> **Notes:**
-> - Pre-built wheels for `cryptography` are available on PyPI for Windows x86-64 and ARM64. Source builds require the [Visual C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and a [Rust toolchain](https://rustup.rs/).
-> - For best display quality (colours, Unicode symbols), use [Windows Terminal](https://aka.ms/terminal). Classic `cmd.exe` works but falls back to ASCII symbols.
-> - If you see garbled output in `cmd.exe`, run `chcp 65001` first to switch to UTF-8.
+Install Rust with [rustup](https://rustup.rs/) (MSVC toolchain) and [Strawberry Perl](https://strawberryperl.com/) for the OpenSSL build, then run `cargo build --release`. For colours and Unicode symbols use Windows Terminal; classic `cmd.exe` falls back to ASCII.
 
 ### Verifying the installation
 
 ```bash
 pqc --version
-pqc --show-backend   # prints the OpenSSL/LibreSSL version in use
+pqc --show-backend   # prints the OpenSSL version in use
 ```
-
-## Building a portable executable
-
-Build a single-file executable that can be distributed without requiring Python on the target machine.
-
-### macOS / Linux
-
-```bash
-make dev      # install pqc + build dependencies into .venv
-make build    # produces dist/pqc
-make clean    # remove build artifacts
-```
-
-### Windows (PowerShell)
-
-```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -e ".[build]"
-python build.py            # produces dist\pqc.exe
-python build.py --clean    # remove build artifacts
-```
-
-### Any platform (generic)
-
-```bash
-pip install -e ".[build]"
-python build.py
-```
-
-The output is a self-contained executable in `dist/` -- copy it to any machine with the same OS and architecture.
 
 ## Usage
 
 ```
-pqc [options] HOST[:PORT] [HOST[:PORT] ...]
+pqc [options] TARGET [TARGET ...]
+pqc [options] --targets-file FILE
 ```
 
-### Quick scan (default)
+### Targets
+
+| Form | Meaning |
+|---|---|
+| `host` or `host:port` | TLS, port 443 by default |
+| `ssh://host[:port]` | SSH algorithm probe, port 22 |
+| `smtp://host[:port]` | TLS after SMTP STARTTLS, port 25 |
+| `imap://` `pop3://` `ftp://` | TLS after the protocol's upgrade, ports 143, 110, 21 |
+| `ldap://host[:port]` | TLS after LDAP StartTLS, port 389 |
+| `postgres://host[:port]` | TLS after a PostgreSQL SSLRequest, port 5432 |
+| `[2001:db8::1]:8443` | IPv6 literals go in brackets |
+
+### Examples
 
 ```bash
 pqc example.com
-pqc example.com:8443
-pqc example.com github.com cloudflare.com
+pqc example.com:8443 github.com cloudflare.com
+pqc ssh://bastion.example.com
+pqc smtp://mail.example.com:587 postgres://db.example.com
+pqc --full example.com                       # enumerate every cipher suite
+pqc -f targets.txt -j 8 --json > scan.json   # a fleet, eight at a time
+pqc -f targets.txt --fail-on kex,legacy      # gate a pipeline
 ```
 
-### Full cipher enumeration
+A targets file has one target per line. Blank lines and anything after `#` are ignored; `-` reads standard input.
 
-```bash
-pqc --full example.com
+```
+# production
+www.example.com
+api.example.com:8443
+ssh://bastion.example.com   # jump host
+smtp://mx.example.com
 ```
 
 ### Options
 
 | Flag | Description |
 |---|---|
-| `--full` | Enumerate all accepted cipher suites (slower) |
-| `--json` | Output results as JSON |
+| `-f, --targets-file FILE` | Read targets from a file (`-` for standard input) |
+| `-j, --jobs N` | Targets scanned at the same time (default: 4) |
+| `--fail-on CONDITIONS` | Exit 1 if any target matches; comma-separated `kex`, `legacy`, `unreachable` |
+| `--full` | Enumerate all accepted cipher suites (slower; many connections) |
+| `--json` | Output results as JSON (an array when there are several targets) |
 | `--no-color` | Disable coloured terminal output |
 | `--timeout SEC` | Connection timeout in seconds (default: 10) |
-| `--starttls PROTO` | STARTTLS upgrade for smtp, imap, pop3, ftp |
+| `--starttls PROTO` | STARTTLS upgrade for targets given without a scheme |
 | `--show-backend` | Print the SSL library version and exit |
 | `-V, --version` | Show version |
+
+### Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | Scan completed and no `--fail-on` condition matched |
+| 1 | A `--fail-on` condition matched on at least one target |
+| 2 | Usage error |
+
+`--fail-on` conditions:
+
+- `kex`: the server completes no post-quantum key exchange.
+- `legacy`: a weakness exploitable today, such as TLS 1.0/1.1, RSA key transport, SHA-1 SSH key exchange or an `ssh-dss` host key.
+- `unreachable`: no handshake completed.
 
 ### Environment variables
 
@@ -157,12 +117,15 @@ pqc --full example.com
 | `NO_COLOR` | Disable colour output (see [no-color.org](https://no-color.org)) |
 | `FORCE_COLOR` | Force colour output even when not a TTY |
 
-### STARTTLS examples
+## Reading the result
 
-```bash
-pqc --starttls smtp mail.example.com:587
-pqc --starttls imap mail.example.com:143
-```
+Each report opens with two verdicts and an overall rating:
+
+- **Key exchange** answers "can traffic recorded today be decrypted later?". It is SAFE when the server completes a handshake with an ML-KEM group (TLS) or offers a post-quantum method (SSH). This is fixable today.
+- **Signatures** covers the certificate chain, the handshake signature and SSH host keys. Public certificate authorities do not issue post-quantum certificates yet, so this is CRIT for almost every server and is not something an operator can fix alone.
+- **Overall** is the worst rating of any component, so it is CRIT wherever Signatures is.
+
+Use the key-exchange verdict, or `--fail-on kex`, to track migration progress.
 
 ## Risk levels
 
@@ -179,12 +142,13 @@ Each cryptographic component is rated on a five-level scale:
 ## What it assesses
 
 - **Protocols**: TLS 1.0 through 1.3
-- **Key exchange**: RSA, DHE, ECDHE, X25519 and their PQC exposure via Shor's algorithm
-- **Authentication**: RSA, ECDSA, EdDSA signature vulnerability
+- **Key exchange**: the group actually negotiated in TLS 1.3 (for example `X25519MLKEM768` or `x25519`), and which of five ML-KEM groups the server accepts when each is offered alone; RSA, DHE and ECDHE in TLS 1.2 suites
+- **Authentication**: the signature scheme used to sign the handshake, plus RSA, ECDSA and EdDSA in suite names
 - **Symmetric ciphers**: Key length vs Grover's algorithm (AES-128 = 64-bit effective quantum security)
 - **Cipher modes**: AEAD (GCM, Poly1305) vs non-AEAD (CBC)
 - **Hashes/MACs**: Collision resistance under quantum (SHA-256 = ~85-bit quantum)
-- **Certificates**: Signature algorithm and public key type quantum vulnerability
+- **Certificates**: Signature algorithm and public key type of the leaf and of every certificate the server sends after it
+- **SSH**: key-exchange methods, host key algorithms and ciphers from the server's KEXINIT message
 
 ## Post-quantum recommendations
 
@@ -199,31 +163,20 @@ The tool recommends migration to NIST-standardized post-quantum algorithms:
 ## Architecture
 
 ```
-src/pqc/
-  cli.py        Command-line interface and orchestration
-  scanner.py    TLS connection, protocol probing, cipher enumeration, cert extraction
-  analyzer.py   Cipher suite parsing and risk assessment against knowledge base
-  reporter.py   Terminal (coloured) and JSON output formatting
-  knowledge.py  PQC risk database mapping algorithms to risk levels
-  models.py     Data structures shared across modules
+src/
+  main.rs       Command-line interface, target parsing, parallel scanning, exit status
+  scanner.rs    TLS connection, STARTTLS upgrades, protocol and group probing, cipher enumeration, certificates
+  ssh.rs        SSH identification string and KEXINIT parsing
+  analyzer.rs   Risk assessment of scan results against the knowledge base
+  reporter.rs   Terminal (coloured) and JSON output formatting
+  knowledge.rs  PQC risk database mapping algorithms to risk levels
+  models.rs     Data structures shared across modules
 ```
 
-## Cross-platform notes
+## Notes and limits
 
-| Feature | macOS | Linux | Windows |
-|---|---|---|---|
-| TLS scanning | OpenSSL / LibreSSL | OpenSSL | OpenSSL (bundled by `cryptography`) |
-| TLS 1.0/1.1 probing | Depends on OpenSSL build | Depends on OpenSSL build | Depends on OpenSSL build |
-| Coloured output | Terminal.app, iTerm2 | Most terminals | Windows Terminal, PowerShell 7+ |
-| Unicode symbols | Always | Always | Windows Terminal; ASCII fallback elsewhere |
-| STARTTLS | All protocols | All protocols | All protocols |
-
-The tool auto-detects terminal capabilities and falls back gracefully:
-- ANSI colours are disabled when the output is not a TTY, when `NO_COLOR` is set, or on Windows terminals that do not support VT100.
-- Unicode symbols (`✓`, `✗`, `○`) fall back to ASCII (`V`, `X`, `o`) when stdout encoding is not UTF-8.
-- TLS 1.0/1.1 probes are skipped automatically if the local OpenSSL build has removed support for those versions.
-
-## Requirements
-
-- Python 3.10+
-- `cryptography` >= 42.0 (for certificate analysis)
+- The key-exchange probe makes about ten TLS connections per target (four protocol versions, one default handshake, five ML-KEM groups). `--full` makes many more.
+- A server marked SAFE for key exchange protects a session only when the client offers ML-KEM as well.
+- For SSH the client chooses the key-exchange method, so the tool reports what the server offers, not what a given client would negotiate.
+- TLS 1.0/1.1 probes report "not offered" when the OpenSSL build cannot speak those versions.
+- ANSI colours are disabled when the output is not a TTY, when `NO_COLOR` is set, or on Windows terminals without VT100 support. Unicode symbols fall back to ASCII when stdout is not UTF-8.

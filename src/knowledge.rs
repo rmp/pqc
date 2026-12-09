@@ -112,6 +112,138 @@ pub fn kex_risk(key: &str) -> RiskAssessment {
     }
 }
 
+/// Risk of a negotiated TLS key-exchange group, by its OpenSSL group name
+/// (e.g. `X25519MLKEM768`, `x25519`, `secp256r1`, `ffdhe2048`).
+pub fn group_risk(group: &str) -> RiskAssessment {
+    let upper = group.to_uppercase();
+    if upper.contains("MLKEM") {
+        if upper.starts_with("MLKEM") {
+            RiskAssessment {
+                level: Risk::Safe,
+                reason: "Pure ML-KEM key exchange (FIPS 203)",
+                recommendation: None,
+            }
+        } else {
+            RiskAssessment {
+                level: Risk::Safe,
+                reason: "Hybrid classical + ML-KEM key exchange (FIPS 203)",
+                recommendation: None,
+            }
+        }
+    } else {
+        RiskAssessment {
+            level: Risk::Crit,
+            reason: "Classical (EC)DH group \u{2014} recorded traffic decryptable via Shor's",
+            recommendation: Some("Enable hybrid PQC key exchange (X25519+ML-KEM-768)"),
+        }
+    }
+}
+
+/// Risk of a TLS 1.3 handshake signature scheme, by its IANA/OpenSSL name
+/// (e.g. `rsa_pss_rsae_sha256`, `ecdsa_secp256r1_sha256`, `ed25519`, `mldsa65`).
+pub fn sigalg_risk(name: &str) -> RiskAssessment {
+    let lower = name.to_lowercase();
+    if lower.contains("mldsa") || lower.contains("ml-dsa") || lower.contains("slhdsa") || lower.contains("slh-dsa") {
+        RiskAssessment {
+            level: Risk::Safe,
+            reason: "Post-quantum handshake signature (FIPS 204/205)",
+            recommendation: None,
+        }
+    } else if lower.contains("rsa") || lower.contains("ecdsa") || lower.contains("ed25519") || lower.contains("ed448") {
+        RiskAssessment {
+            level: Risk::Crit,
+            reason: "Classical handshake signature \u{2014} forgeable via Shor's",
+            recommendation: Some("Deploy ML-DSA (FIPS 204) certificates"),
+        }
+    } else {
+        UNKNOWN
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSH
+// ---------------------------------------------------------------------------
+
+/// True if an SSH key-exchange method includes a post-quantum KEM.
+pub fn ssh_kex_is_pq(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("mlkem") || lower.contains("sntrup")
+}
+
+/// True if an SSH algorithm is weak against a classical attacker today.
+pub fn ssh_is_legacy(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower == "diffie-hellman-group1-sha1"
+        || lower == "diffie-hellman-group14-sha1"
+        || lower == "diffie-hellman-group-exchange-sha1"
+        || lower == "ssh-dss"
+}
+
+pub fn ssh_kex_risk(name: &str) -> RiskAssessment {
+    if ssh_kex_is_pq(name) {
+        RiskAssessment {
+            level: Risk::Safe,
+            reason: "Hybrid post-quantum key exchange",
+            recommendation: None,
+        }
+    } else if ssh_is_legacy(name) {
+        RiskAssessment {
+            level: Risk::Crit,
+            reason: "SHA-1 key exchange \u{2014} weak today and quantum-vulnerable",
+            recommendation: Some("Remove SHA-1 key exchange methods from the server"),
+        }
+    } else {
+        RiskAssessment {
+            level: Risk::Crit,
+            reason: "Classical (EC)DH \u{2014} recorded sessions decryptable via Shor's",
+            recommendation: Some("Offer mlkem768x25519-sha256 (OpenSSH 9.9+) or sntrup761x25519-sha512"),
+        }
+    }
+}
+
+pub fn ssh_host_key_risk(name: &str) -> RiskAssessment {
+    let lower = name.to_lowercase();
+    if lower.contains("mldsa") || lower.contains("ml-dsa") || lower.contains("slhdsa") {
+        RiskAssessment {
+            level: Risk::Safe,
+            reason: "Post-quantum host key signature",
+            recommendation: None,
+        }
+    } else if lower == "ssh-dss" {
+        RiskAssessment {
+            level: Risk::Crit,
+            reason: "DSA host key \u{2014} weak today and quantum-vulnerable",
+            recommendation: Some("Remove the ssh-dss host key"),
+        }
+    } else {
+        RiskAssessment {
+            level: Risk::Crit,
+            reason: "Classical host key signature \u{2014} forgeable via Shor's",
+            recommendation: Some("Adopt a post-quantum host key algorithm when the SSH server offers one"),
+        }
+    }
+}
+
+pub fn ssh_cipher_risk(name: &str) -> RiskAssessment {
+    let lower = name.to_lowercase();
+    let key = if lower.starts_with("chacha20") {
+        "CHACHA20"
+    } else if lower.starts_with("aes256") {
+        "AES-256"
+    } else if lower.starts_with("aes192") {
+        "AES-192"
+    } else if lower.starts_with("aes128") {
+        "AES-128"
+    } else if lower.starts_with("3des") {
+        "3DES"
+    } else if lower.starts_with("arcfour") {
+        "RC4"
+    } else {
+        return UNKNOWN;
+    };
+    cipher_risk(key)
+}
+
 // ---------------------------------------------------------------------------
 // Authentication / signatures — Shor's algorithm again
 // ---------------------------------------------------------------------------
@@ -502,6 +634,60 @@ mod tests {
     fn kex_psk_med() {
         let r = kex_risk("PSK");
         assert_eq!(r.level, Risk::Med);
+    }
+
+    #[test]
+    fn group_hybrid_and_pure_mlkem_are_safe() {
+        for g in &["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM768", "mlkem1024"] {
+            assert_eq!(group_risk(g).level, Risk::Safe, "{} should be SAFE", g);
+        }
+    }
+
+    #[test]
+    fn sigalg_classical_and_pq() {
+        for n in &["rsa_pss_rsae_sha256", "ecdsa_secp256r1_sha256", "ed25519", "rsa_pkcs1_sha256"] {
+            assert_eq!(sigalg_risk(n).level, Risk::Crit, "{}", n);
+        }
+        for n in &["mldsa65", "ML-DSA-87", "slhdsa_sha2_128s"] {
+            assert_eq!(sigalg_risk(n).level, Risk::Safe, "{}", n);
+        }
+        assert_eq!(sigalg_risk("something-new").level, Risk::Med);
+    }
+
+    #[test]
+    fn ssh_kex_classification() {
+        for n in &["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"] {
+            assert!(ssh_kex_is_pq(n));
+            assert_eq!(ssh_kex_risk(n).level, Risk::Safe, "{}", n);
+        }
+        for n in &["curve25519-sha256", "ecdh-sha2-nistp256", "diffie-hellman-group16-sha512"] {
+            assert!(!ssh_kex_is_pq(n));
+            assert!(!ssh_is_legacy(n));
+            assert_eq!(ssh_kex_risk(n).level, Risk::Crit, "{}", n);
+        }
+        assert!(ssh_is_legacy("diffie-hellman-group1-sha1"));
+        assert!(ssh_kex_risk("diffie-hellman-group1-sha1").reason.contains("SHA-1"));
+    }
+
+    #[test]
+    fn ssh_host_keys_and_ciphers() {
+        for n in &["ssh-ed25519", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ssh-dss"] {
+            assert_eq!(ssh_host_key_risk(n).level, Risk::Crit, "{}", n);
+        }
+        assert!(ssh_is_legacy("ssh-dss"));
+        assert_eq!(ssh_cipher_risk("aes256-gcm@openssh.com").level, Risk::Safe);
+        assert_eq!(ssh_cipher_risk("chacha20-poly1305@openssh.com").level, Risk::Safe);
+        assert_eq!(ssh_cipher_risk("aes128-ctr").level, cipher_risk("AES-128").level);
+        assert_eq!(ssh_cipher_risk("mystery-cipher").level, Risk::Med);
+    }
+
+    #[test]
+    fn group_classical_is_crit() {
+        for g in &["x25519", "X25519", "secp256r1", "secp384r1", "x448", "ffdhe2048"] {
+            let r = group_risk(g);
+            assert_eq!(r.level, Risk::Crit, "{} should be CRIT", g);
+            assert!(r.recommendation.is_some());
+        }
     }
 
     #[test]
