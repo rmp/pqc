@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use crate::knowledge;
 use crate::models::{
-    Analysis, CertAnalysis, CipherAnalysis, CipherInfo, ComponentRisk, ProtocolRisk, Risk,
-    RiskAssessment, ScanResult,
+    Analysis, CertAnalysis, CipherAnalysis, CipherInfo, ComponentRisk, KexAnalysis, ProtocolRisk,
+    Risk, RiskAssessment, ScanResult, SshAnalysis, SshInfo,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,13 +183,28 @@ fn extract_mac(name: &str) -> &'static str {
 // Risk assessment helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn analyze_cipher(cipher: &CipherInfo, is_negotiated: bool) -> CipherAnalysis {
+    analyze_cipher_with_group(cipher, is_negotiated, None)
+}
+
+/// As `analyze_cipher`. For TLS 1.3 suites the key exchange is not part of
+/// the suite name, so `tls13_group` (the group the server negotiates) decides
+/// the key-exchange risk when it is known.
+fn analyze_cipher_with_group(
+    cipher: &CipherInfo,
+    is_negotiated: bool,
+    tls13_group: Option<&str>,
+) -> CipherAnalysis {
     let kex_name = extract_kex(&cipher.name);
+    let tls13_group = if kex_name == "TLS1.3" { tls13_group } else { None };
     let auth_name = extract_auth(&cipher.name);
     let (cipher_name, _mode_name) = extract_cipher(&cipher.name, cipher.bits);
     let mac_name = extract_mac(&cipher.name);
 
-    let kex_risk = if kex_name == "TLS1.3" {
+    let kex_risk = if let Some(group) = tls13_group {
+        knowledge::group_risk(group)
+    } else if kex_name == "TLS1.3" {
         RiskAssessment {
             level: Risk::Crit,
             reason: "TLS 1.3 uses ECDHE/X25519 by default \u{2014} vulnerable to Shor's",
@@ -215,7 +230,7 @@ fn analyze_cipher(cipher: &CipherInfo, is_negotiated: bool) -> CipherAnalysis {
         bits: cipher.bits,
         key_exchange: ComponentRisk {
             component: "Key Exchange",
-            value: kex_name.to_string(),
+            value: tls13_group.unwrap_or(kex_name).to_string(),
             assessment: kex_risk,
         },
         authentication: ComponentRisk {
@@ -325,7 +340,109 @@ fn collect_recommendations(
 // Main analysis entry point
 // ---------------------------------------------------------------------------
 
+fn analyze_ssh_result(scan_result: &ScanResult, info: Option<&SshInfo>) -> Analysis {
+    let component = |component: &'static str, value: &str, assessment: RiskAssessment| ComponentRisk {
+        component,
+        value: value.to_string(),
+        assessment,
+    };
+
+    let ssh = info.map(|i| SshAnalysis {
+        banner: i.banner.clone(),
+        kex: i
+            .kex_algorithms
+            .iter()
+            .map(|k| component("Key Exchange", k, knowledge::ssh_kex_risk(k)))
+            .collect(),
+        host_keys: i
+            .host_key_algorithms
+            .iter()
+            .map(|k| component("Host Key", k, knowledge::ssh_host_key_risk(k)))
+            .collect(),
+        ciphers: i
+            .ciphers
+            .iter()
+            .map(|c| component("Encryption", c, knowledge::ssh_cipher_risk(c)))
+            .collect(),
+    });
+
+    let mut key_exchange = KexAnalysis::default();
+    let mut legacy = Vec::new();
+    let mut kex_verdict = None;
+    let mut auth_verdict = None;
+    let mut recommendations: Vec<RiskAssessment> = Vec::new();
+
+    if let (Some(i), Some(a)) = (info, &ssh) {
+        // The client chooses the method, so a server is post-quantum capable
+        // as soon as it offers one such method.
+        let pq: Vec<String> = i
+            .kex_algorithms
+            .iter()
+            .filter(|k| knowledge::ssh_kex_is_pq(k))
+            .cloned()
+            .collect();
+        key_exchange.pq_kex_supported = Some(!pq.is_empty());
+        key_exchange.pq_groups_accepted = pq;
+        kex_verdict = Some(if key_exchange.pq_kex_supported == Some(true) {
+            Risk::Safe
+        } else {
+            Risk::Crit
+        });
+        auth_verdict = a.host_keys.iter().map(|c| c.assessment.level).min();
+
+        for name in i.kex_algorithms.iter().chain(&i.host_key_algorithms) {
+            if knowledge::ssh_is_legacy(name) {
+                legacy.push(format!("{} offered", name));
+            }
+        }
+
+        // Classical key-exchange methods are only worth a recommendation when
+        // no post-quantum method is offered beside them.
+        let mut seen: HashSet<&'static str> = HashSet::new();
+        let kex_iter = a
+            .kex
+            .iter()
+            .filter(|c| kex_verdict == Some(Risk::Crit) || knowledge::ssh_is_legacy(&c.value));
+        for c in kex_iter.chain(&a.host_keys).chain(&a.ciphers) {
+            if let Some(rec) = c.assessment.recommendation {
+                if seen.insert(rec) {
+                    recommendations.push(c.assessment);
+                }
+            }
+        }
+        recommendations.sort_by_key(|r| r.level);
+    }
+
+    let overall_risk = match (kex_verdict, auth_verdict) {
+        (Some(k), Some(a)) => Some(k.min(a)),
+        (k, a) => k.or(a),
+    };
+
+    Analysis {
+        host: scan_result.host.clone(),
+        port: scan_result.port,
+        service: "ssh".to_string(),
+        scan_time: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        protocols: vec![],
+        cipher_analyses: vec![],
+        key_exchange,
+        cert_analysis: None,
+        chain: vec![],
+        handshake_signature: None,
+        ssh,
+        legacy,
+        recommendations,
+        kex_verdict,
+        auth_verdict,
+        overall_risk,
+    }
+}
+
 pub fn analyze(scan_result: &ScanResult) -> Analysis {
+    if scan_result.service == "ssh" {
+        return analyze_ssh_result(scan_result, scan_result.ssh.as_ref());
+    }
+
     let any_supported = scan_result.protocols.values().any(|&v| v);
 
     // Protocol risk table
@@ -347,25 +464,102 @@ pub fn analyze(scan_result: &ScanResult) -> Analysis {
     }
 
     // Cipher analyses
+    // The group applies to every TLS 1.3 suite: in TLS 1.3 the key exchange
+    // is negotiated independently of the cipher suite. Prefer the group from
+    // the default handshake; if that handshake was TLS 1.2, fall back to a
+    // PQ group the server accepted when it was offered alone.
+    let negotiated_is_tls13 = scan_result
+        .negotiated
+        .as_ref()
+        .map(|c| c.protocol == "TLSv1.3")
+        .unwrap_or(false);
+    let tls13_group: Option<&str> = if negotiated_is_tls13 {
+        scan_result.kex.negotiated_group.as_deref()
+    } else {
+        None
+    }
+    .or_else(|| scan_result.kex.pq_groups_accepted.first().map(String::as_str));
+
     let negotiated_name = scan_result.negotiated.as_ref().map(|c| c.name.as_str());
     let cipher_analyses: Vec<CipherAnalysis> = if !scan_result.ciphers.is_empty() {
         scan_result
             .ciphers
             .iter()
-            .map(|c| analyze_cipher(c, Some(c.name.as_str()) == negotiated_name))
+            .map(|c| {
+                analyze_cipher_with_group(c, Some(c.name.as_str()) == negotiated_name, tls13_group)
+            })
             .collect()
     } else if let Some(neg) = &scan_result.negotiated {
-        vec![analyze_cipher(neg, true)]
+        vec![analyze_cipher_with_group(neg, true, tls13_group)]
     } else {
         vec![]
     };
 
+    // Key-exchange posture
+    let pq_negotiated = scan_result
+        .kex
+        .negotiated_group
+        .as_deref()
+        .map(crate::scanner::is_pq_group)
+        .unwrap_or(false);
+    let pq_kex_supported = if pq_negotiated || !scan_result.kex.pq_groups_accepted.is_empty() {
+        Some(true)
+    } else if any_supported {
+        Some(false)
+    } else {
+        None
+    };
+    let key_exchange = KexAnalysis {
+        negotiated: scan_result
+            .kex
+            .negotiated_group
+            .as_ref()
+            .map(|g| ComponentRisk {
+                component: "Negotiated",
+                value: g.clone(),
+                assessment: knowledge::group_risk(g),
+            }),
+        pq_groups_probed: scan_result.kex.pq_groups_probed.clone(),
+        pq_groups_accepted: scan_result.kex.pq_groups_accepted.clone(),
+        pq_kex_supported,
+    };
+
     // Certificate analysis
     let cert_analysis = scan_result.certificate.as_ref().map(|c| analyze_cert(c));
+    let chain: Vec<CertAnalysis> = scan_result.chain.iter().map(analyze_cert).collect();
+    let handshake_signature = scan_result.peer_signature.as_ref().map(|name| ComponentRisk {
+        component: "Handshake Sig",
+        value: name.clone(),
+        assessment: knowledge::sigalg_risk(name),
+    });
+
+    // Weaknesses a classical attacker can use today
+    let mut legacy: Vec<String> = protocols
+        .iter()
+        .filter(|p| p.supported && matches!(p.protocol.as_str(), "TLSv1" | "TLSv1.1"))
+        .map(|p| format!("{} enabled", p.protocol))
+        .collect();
+    for ca in &cipher_analyses {
+        if ca.key_exchange.value == "RSA" {
+            legacy.push(format!("RSA key transport without forward secrecy ({})", ca.name));
+        }
+    }
 
     // Recommendations
-    let recommendations =
+    let mut recommendations =
         collect_recommendations(&protocols, &cipher_analyses, cert_analysis.as_ref());
+    for extra in chain
+        .iter()
+        .flat_map(|c| [c.key_risk.assessment, c.sig_risk.assessment])
+        .chain(handshake_signature.iter().map(|c| c.assessment))
+    {
+        if let Some(rec) = extra.recommendation {
+            if !recommendations.iter().any(|r| r.recommendation == Some(rec)) {
+                recommendations.push(extra);
+            }
+        }
+    }
+    recommendations.sort_by_key(|r| r.level);
 
     // Overall risk = minimum (worst) risk across all components
     let mut all_risks: Vec<Risk> = Vec::new();
@@ -380,20 +574,43 @@ pub fn analyze(scan_result: &ScanResult) -> Analysis {
         all_risks.push(ca.encryption.assessment.level);
         all_risks.push(ca.mac.assessment.level);
     }
-    if let Some(cert) = &cert_analysis {
-        all_risks.push(cert.key_risk.assessment.level);
-        all_risks.push(cert.sig_risk.assessment.level);
+    // Authenticity verdict: every signature the client relies on.
+    let mut auth_risks: Vec<Risk> = Vec::new();
+    for cert in cert_analysis.iter().chain(&chain) {
+        auth_risks.push(cert.key_risk.assessment.level);
+        auth_risks.push(cert.sig_risk.assessment.level);
     }
+    if let Some(sig) = &handshake_signature {
+        auth_risks.push(sig.assessment.level);
+    }
+    let auth_verdict = auth_risks.iter().copied().min();
+    all_risks.extend(&auth_risks);
+
+    // Confidentiality verdict: is recorded traffic safe from later decryption?
+    let kex_verdict = match key_exchange.pq_kex_supported {
+        Some(true) => Some(Risk::Safe),
+        Some(false) => Some(Risk::Crit),
+        None => None,
+    };
+
     let overall_risk = all_risks.iter().copied().min();
 
     Analysis {
         host: scan_result.host.clone(),
         port: scan_result.port,
+        service: "tls".to_string(),
         scan_time: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         protocols,
         cipher_analyses,
+        key_exchange,
         cert_analysis,
+        chain,
+        handshake_signature,
+        ssh: None,
+        legacy,
         recommendations,
+        kex_verdict,
+        auth_verdict,
         overall_risk,
     }
 }
@@ -899,7 +1116,7 @@ mod tests {
             negotiated,
             ciphers,
             certificate,
-            errors: vec![],
+            ..Default::default()
         }
     }
 
@@ -1025,5 +1242,201 @@ mod tests {
         let tls12 = analysis.protocols.iter().find(|p| p.protocol == "TLSv1.2").unwrap();
         assert!(!tls12.supported);
         assert!(tls12.assessment.is_none());
+    }
+
+    // --- key-exchange group handling ---
+
+    fn tls13_scan(group: Option<&str>, accepted: &[&str]) -> ScanResult {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.3".to_string(), true);
+        let mut sr = make_scan_result(
+            "example.com",
+            443,
+            protocols,
+            Some(make_cipher("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)),
+            vec![],
+            None,
+        );
+        sr.kex.negotiated_group = group.map(str::to_string);
+        sr.kex.pq_groups_probed = vec!["X25519MLKEM768".to_string()];
+        sr.kex.pq_groups_accepted = accepted.iter().map(|s| s.to_string()).collect();
+        sr
+    }
+
+    #[test]
+    fn tls13_hybrid_group_makes_kex_safe() {
+        let analysis = analyze(&tls13_scan(Some("X25519MLKEM768"), &["X25519MLKEM768"]));
+        let ca = &analysis.cipher_analyses[0];
+        assert_eq!(ca.key_exchange.value, "X25519MLKEM768");
+        assert_eq!(ca.key_exchange.assessment.level, Risk::Safe);
+        assert_eq!(analysis.key_exchange.pq_kex_supported, Some(true));
+    }
+
+    #[test]
+    fn tls13_classical_group_stays_crit() {
+        let analysis = analyze(&tls13_scan(Some("x25519"), &[]));
+        let ca = &analysis.cipher_analyses[0];
+        assert_eq!(ca.key_exchange.value, "x25519");
+        assert_eq!(ca.key_exchange.assessment.level, Risk::Crit);
+        assert_eq!(analysis.key_exchange.pq_kex_supported, Some(false));
+    }
+
+    #[test]
+    fn tls13_unknown_group_keeps_original_assessment() {
+        let analysis = analyze(&tls13_scan(None, &[]));
+        let ca = &analysis.cipher_analyses[0];
+        assert_eq!(ca.key_exchange.value, "TLS1.3");
+        assert_eq!(ca.key_exchange.assessment.level, Risk::Crit);
+    }
+
+    #[test]
+    fn tls12_suite_ignores_tls13_group() {
+        let ci = make_cipher("ECDHE-RSA-AES256-GCM-SHA384", "TLSv1.2", 256);
+        let ca = analyze_cipher_with_group(&ci, false, Some("X25519MLKEM768"));
+        assert_eq!(ca.key_exchange.value, "ECDHE");
+        assert_eq!(ca.key_exchange.assessment.level, Risk::Crit);
+    }
+
+    #[test]
+    fn no_connection_leaves_pq_support_unknown() {
+        let sr = make_scan_result("down.example", 443, HashMap::new(), None, vec![], None);
+        assert_eq!(analyze(&sr).key_exchange.pq_kex_supported, None);
+    }
+
+    // --- verdicts, legacy items, chain, handshake signature ---
+
+    #[test]
+    fn verdicts_separate_key_exchange_from_signatures() {
+        let mut sr = tls13_scan(Some("X25519MLKEM768"), &["X25519MLKEM768"]);
+        sr.certificate = Some(make_cert("ecdsa-with-SHA256", "EC", 256));
+        let a = analyze(&sr);
+        assert_eq!(a.kex_verdict, Some(Risk::Safe));
+        assert_eq!(a.auth_verdict, Some(Risk::Crit));
+        assert_eq!(a.overall_risk, Some(Risk::Crit));
+        assert_eq!(a.service, "tls");
+    }
+
+    #[test]
+    fn kex_verdict_crit_without_pq_group() {
+        let a = analyze(&tls13_scan(Some("x25519"), &[]));
+        assert_eq!(a.kex_verdict, Some(Risk::Crit));
+    }
+
+    #[test]
+    fn verdicts_none_when_unreachable() {
+        let sr = make_scan_result("down.example", 443, HashMap::new(), None, vec![], None);
+        let a = analyze(&sr);
+        assert_eq!(a.kex_verdict, None);
+        assert_eq!(a.auth_verdict, None);
+        assert!(!a.reachable());
+    }
+
+    #[test]
+    fn chain_certificates_are_analysed_and_count_towards_auth() {
+        let mut sr = tls13_scan(Some("X25519MLKEM768"), &["X25519MLKEM768"]);
+        sr.certificate = Some(make_cert("ML-DSA-65", "ML-DSA", 0));
+        sr.chain = vec![make_cert("sha256WithRSAEncryption", "RSA", 2048)];
+        let a = analyze(&sr);
+        assert_eq!(a.chain.len(), 1);
+        assert_eq!(a.chain[0].key_risk.assessment.level, Risk::Crit);
+        // A post-quantum leaf under a classical intermediate is still forgeable.
+        assert_eq!(a.auth_verdict, Some(Risk::Crit));
+    }
+
+    #[test]
+    fn handshake_signature_is_reported() {
+        let mut sr = tls13_scan(Some("x25519"), &[]);
+        sr.peer_signature = Some("rsa_pss_rsae_sha256".to_string());
+        let a = analyze(&sr);
+        let sig = a.handshake_signature.unwrap();
+        assert_eq!(sig.value, "rsa_pss_rsae_sha256");
+        assert_eq!(sig.assessment.level, Risk::Crit);
+        assert_eq!(a.auth_verdict, Some(Risk::Crit));
+    }
+
+    #[test]
+    fn legacy_lists_old_protocols_and_rsa_key_transport() {
+        let mut protocols = HashMap::new();
+        protocols.insert("TLSv1.2".to_string(), true);
+        protocols.insert("TLSv1".to_string(), true);
+        let sr = make_scan_result(
+            "old.example",
+            443,
+            protocols,
+            Some(make_cipher("AES256-SHA", "TLSv1.2", 256)),
+            vec![],
+            None,
+        );
+        let a = analyze(&sr);
+        assert!(a.legacy.iter().any(|l| l == "TLSv1 enabled"));
+        assert!(a.legacy.iter().any(|l| l.starts_with("RSA key transport")));
+    }
+
+    #[test]
+    fn legacy_empty_for_modern_server() {
+        assert!(analyze(&tls13_scan(Some("X25519MLKEM768"), &["X25519MLKEM768"])).legacy.is_empty());
+    }
+
+    // --- SSH ---
+
+    fn ssh_scan(kex: &[&str], host_keys: &[&str]) -> ScanResult {
+        ScanResult {
+            host: "ssh.example".to_string(),
+            port: 22,
+            service: "ssh".to_string(),
+            ssh: Some(SshInfo {
+                banner: "SSH-2.0-OpenSSH_10.0".to_string(),
+                kex_algorithms: kex.iter().map(|s| s.to_string()).collect(),
+                host_key_algorithms: host_keys.iter().map(|s| s.to_string()).collect(),
+                ciphers: vec!["chacha20-poly1305@openssh.com".to_string()],
+                macs: vec![],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ssh_with_pq_kex_is_safe_for_key_exchange() {
+        let a = analyze(&ssh_scan(&["mlkem768x25519-sha256", "curve25519-sha256"], &["ssh-ed25519"]));
+        assert_eq!(a.service, "ssh");
+        assert_eq!(a.kex_verdict, Some(Risk::Safe));
+        assert_eq!(a.auth_verdict, Some(Risk::Crit));
+        assert_eq!(a.key_exchange.pq_kex_supported, Some(true));
+        assert_eq!(a.key_exchange.pq_groups_accepted, vec!["mlkem768x25519-sha256"]);
+        assert!(a.legacy.is_empty());
+        // Classical methods beside a post-quantum one need no key-exchange advice.
+        assert!(!a.recommendations.iter().any(|r| r.recommendation.unwrap().contains("mlkem")));
+    }
+
+    #[test]
+    fn ssh_classical_only_is_crit_with_advice() {
+        let a = analyze(&ssh_scan(&["curve25519-sha256"], &["ssh-ed25519"]));
+        assert_eq!(a.kex_verdict, Some(Risk::Crit));
+        assert_eq!(a.key_exchange.pq_kex_supported, Some(false));
+        assert!(a.recommendations.iter().any(|r| r.recommendation.unwrap().contains("mlkem")));
+    }
+
+    #[test]
+    fn ssh_sha1_kex_and_dss_are_legacy() {
+        let a = analyze(&ssh_scan(
+            &["mlkem768x25519-sha256", "diffie-hellman-group1-sha1"],
+            &["ssh-ed25519", "ssh-dss"],
+        ));
+        assert_eq!(a.legacy, vec!["diffie-hellman-group1-sha1 offered", "ssh-dss offered"]);
+        assert!(a.recommendations.iter().any(|r| r.recommendation.unwrap().contains("SHA-1")));
+    }
+
+    #[test]
+    fn ssh_probe_failure_is_unreachable() {
+        let sr = ScanResult {
+            host: "ssh.example".to_string(),
+            port: 22,
+            service: "ssh".to_string(),
+            ..Default::default()
+        };
+        let a = analyze(&sr);
+        assert!(!a.reachable());
+        assert!(a.ssh.is_none());
+        assert_eq!(a.key_exchange.pq_kex_supported, None);
     }
 }

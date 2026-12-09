@@ -51,7 +51,7 @@ fn scan_result(
         negotiated,
         ciphers,
         certificate,
-        errors: vec![],
+        ..Default::default()
     }
 }
 
@@ -469,4 +469,64 @@ fn analyze_scan_errors_dont_affect_analysis() {
     sr.errors.push("some warning".to_string());
     let analysis = analyze(&sr);
     assert_eq!(analysis.cipher_analyses.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// SSH and verdict reporting
+// ---------------------------------------------------------------------------
+
+fn ssh_result() -> ScanResult {
+    ScanResult {
+        host: "ssh.example".to_string(),
+        port: 22,
+        service: "ssh".to_string(),
+        ssh: Some(pqc::models::SshInfo {
+            banner: "SSH-2.0-OpenSSH_10.0".to_string(),
+            kex_algorithms: vec!["mlkem768x25519-sha256".to_string(), "curve25519-sha256".to_string()],
+            host_key_algorithms: vec!["ssh-ed25519".to_string()],
+            ciphers: vec!["aes256-gcm@openssh.com".to_string()],
+            macs: vec![],
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ssh_text_report_lists_algorithms_and_verdicts() {
+    let text = report_text(&analyze(&ssh_result()), Some(false));
+    assert!(text.contains("ssh.example:22 (ssh)"));
+    assert!(text.contains("SSH ALGORITHMS"));
+    assert!(text.contains("mlkem768x25519-sha256"));
+    assert!(text.contains("Key exchange: SAFE"));
+    assert!(text.contains("Signatures:   CRIT"));
+    assert!(!text.contains("TLS 1.3 GROUPS"));
+}
+
+#[test]
+fn ssh_json_report_has_service_and_verdicts() {
+    let parsed: serde_json::Value = serde_json::from_str(&report_json(&analyze(&ssh_result()))).unwrap();
+    assert_eq!(parsed["service"], "ssh");
+    assert_eq!(parsed["kex_verdict"], "SAFE");
+    assert_eq!(parsed["auth_verdict"], "CRIT");
+    assert_eq!(parsed["ssh"]["kex"][0]["value"], "mlkem768x25519-sha256");
+    assert_eq!(parsed["key_exchange"]["pq_kex_supported"], true);
+}
+
+#[test]
+fn tls_report_shows_chain_and_legacy_sections() {
+    let mut sr = scan_result(
+        "old.example",
+        &["TLSv1.2", "TLSv1"],
+        Some(cipher("AES256-SHA", "TLSv1.2", 256)),
+        vec![],
+        Some(cert("sha256WithRSAEncryption", "RSA", 2048)),
+    );
+    sr.chain = vec![cert("sha384WithRSAEncryption", "RSA", 4096)];
+    let analysis = analyze(&sr);
+    let text = report_text(&analysis, Some(false));
+    assert!(text.contains("CERTIFICATE CHAIN"));
+    assert!(text.contains("RSA 4096-bit"));
+    assert!(text.contains("WEAK TODAY"));
+    assert!(text.contains("TLSv1 enabled"));
+    assert_eq!(analysis.kex_verdict, Some(Risk::Crit));
 }

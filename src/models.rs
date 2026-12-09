@@ -95,14 +95,44 @@ pub struct CertInfo {
     pub san: Vec<String>,
 }
 
+/// Key-exchange group details gathered from TLS 1.3 handshakes.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KexInfo {
+    /// Group negotiated when the client offers its default group list
+    /// (which includes the X25519MLKEM768 hybrid).
+    pub negotiated_group: Option<String>,
+    /// Post-quantum groups offered one at a time to the server.
+    pub pq_groups_probed: Vec<String>,
+    /// Subset of `pq_groups_probed` the server completed a handshake with.
+    pub pq_groups_accepted: Vec<String>,
+}
+
+/// Algorithm lists advertised by an SSH server in its KEXINIT message.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SshInfo {
+    pub banner: String,
+    pub kex_algorithms: Vec<String>,
+    pub host_key_algorithms: Vec<String>,
+    pub ciphers: Vec<String>,
+    pub macs: Vec<String>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct ScanResult {
     pub host: String,
     pub port: u16,
+    /// `"tls"` or `"ssh"`. Empty means TLS.
+    pub service: String,
     pub protocols: std::collections::HashMap<String, bool>,
     pub negotiated: Option<CipherInfo>,
     pub ciphers: Vec<CipherInfo>,
     pub certificate: Option<CertInfo>,
+    /// Certificates the server sent after the leaf (intermediates, sometimes the root).
+    pub chain: Vec<CertInfo>,
+    /// Signature scheme the server used to sign the handshake (e.g. `rsa_pss_rsae_sha256`).
+    pub peer_signature: Option<String>,
+    pub kex: KexInfo,
+    pub ssh: Option<SshInfo>,
     pub errors: Vec<String>,
 }
 
@@ -147,16 +177,60 @@ pub struct ProtocolRisk {
     pub assessment: Option<RiskAssessment>,
 }
 
+/// Post-quantum key-exchange posture of the service.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KexAnalysis {
+    /// Negotiated group and its risk, when a group could be read.
+    pub negotiated: Option<ComponentRisk>,
+    pub pq_groups_probed: Vec<String>,
+    pub pq_groups_accepted: Vec<String>,
+    /// `Some(true)` if the server completes a handshake with any ML-KEM
+    /// group, `Some(false)` if it does not, `None` if nothing could be tested.
+    pub pq_kex_supported: Option<bool>,
+}
+
+/// Risk of each algorithm an SSH server advertises.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SshAnalysis {
+    pub banner: String,
+    pub kex: Vec<ComponentRisk>,
+    pub host_keys: Vec<ComponentRisk>,
+    pub ciphers: Vec<ComponentRisk>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Analysis {
     pub host: String,
     pub port: u16,
+    /// `"tls"` or `"ssh"`.
+    pub service: String,
     pub scan_time: String,
     pub protocols: Vec<ProtocolRisk>,
     pub cipher_analyses: Vec<CipherAnalysis>,
+    pub key_exchange: KexAnalysis,
     pub cert_analysis: Option<CertAnalysis>,
+    /// Certificates sent after the leaf, in the order the server sent them.
+    pub chain: Vec<CertAnalysis>,
+    /// Signature scheme used to sign the TLS handshake, when it could be read.
+    pub handshake_signature: Option<ComponentRisk>,
+    pub ssh: Option<SshAnalysis>,
+    /// Weaknesses exploitable by a classical attacker today (old protocol
+    /// versions, RSA key transport, SHA-1 key exchange).
+    pub legacy: Vec<String>,
     pub recommendations: Vec<RiskAssessment>,
+    /// Confidentiality of recorded traffic: fixable today with ML-KEM.
+    pub kex_verdict: Option<Risk>,
+    /// Authenticity (certificates, host keys, handshake signature): mostly
+    /// waiting on post-quantum certificates being issued.
+    pub auth_verdict: Option<Risk>,
     pub overall_risk: Option<Risk>,
+}
+
+impl Analysis {
+    /// False when no handshake of any kind completed.
+    pub fn reachable(&self) -> bool {
+        self.overall_risk.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -301,8 +375,16 @@ mod tests {
             scan_time: "2024-01-01 00:00:00 UTC".to_string(),
             protocols: vec![],
             cipher_analyses: vec![],
+            key_exchange: KexAnalysis::default(),
             cert_analysis: None,
+            chain: vec![],
+            handshake_signature: None,
+            ssh: None,
+            legacy: vec![],
+            service: "tls".to_string(),
             recommendations: vec![],
+            kex_verdict: None,
+            auth_verdict: None,
             overall_risk: None,
         };
         let json = serde_json::to_value(&analysis).unwrap();

@@ -2,7 +2,10 @@
 
 use std::io::IsTerminal;
 
-use crate::models::{Analysis, CertAnalysis, CipherAnalysis, ComponentRisk, ProtocolRisk, Risk};
+use crate::models::{
+    Analysis, CertAnalysis, CipherAnalysis, ComponentRisk, KexAnalysis, ProtocolRisk, Risk,
+    SshAnalysis,
+};
 
 // ---------------------------------------------------------------------------
 // Terminal capability detection
@@ -159,18 +162,36 @@ impl Palette {
 // ---------------------------------------------------------------------------
 
 fn render_header(pal: &Palette, analysis: &Analysis) -> String {
+    let verdict = |r: Option<Risk>, note: &str| match r {
+        Some(r) => format!("{} {} {}", pal.risk_tag(r), pal.risk_icon(r), note),
+        None => "N/A".to_string(),
+    };
+    let kex_note = match analysis.kex_verdict {
+        Some(Risk::Safe) => "post-quantum key exchange available",
+        Some(_) => "recorded traffic can be decrypted later; fixable today",
+        None => "",
+    };
+    let auth_note = match analysis.auth_verdict {
+        Some(Risk::Safe) => "post-quantum signatures",
+        Some(_) if analysis.service == "ssh" => "classical host keys; replace when the server offers a post-quantum one",
+        Some(_) => "classical signatures; replace when post-quantum certificates are issued",
+        None => "",
+    };
     let overall = match analysis.overall_risk {
         Some(r) => format!("{} {}", pal.risk_tag(r), pal.risk_icon(r)),
         None => "N/A (connection failed)".to_string(),
     };
     format!(
-        "\n{}pqc - Post-Quantum Cryptography Analyzer{}\n{}\n\n  Target:  {}:{}\n  Scanned: {}\n  Overall: {}\n",
+        "\n{}pqc - Post-Quantum Cryptography Analyzer{}\n{}\n\n  Target:  {}:{} ({})\n  Scanned: {}\n\n  Key exchange: {}\n  Signatures:   {}\n  Overall: {}\n",
         pal.bold(),
         pal.reset(),
         "=".repeat(50),
         analysis.host,
         analysis.port,
+        analysis.service,
         analysis.scan_time,
+        verdict(analysis.kex_verdict, kex_note),
+        verdict(analysis.auth_verdict, auth_note),
         overall,
     )
 }
@@ -240,6 +261,86 @@ fn render_ciphers(pal: &Palette, ciphers: &[CipherAnalysis]) -> String {
     lines.join("\n")
 }
 
+fn render_key_exchange(pal: &Palette, kex: &KexAnalysis) -> String {
+    let mut lines = vec![render_section(pal, "KEY EXCHANGE (TLS 1.3 GROUPS)")];
+    if let Some(neg) = &kex.negotiated {
+        lines.push(render_component(pal, neg));
+    }
+    if !kex.pq_groups_probed.is_empty() {
+        let accepted = if kex.pq_groups_accepted.is_empty() {
+            format!("none of {} offered", kex.pq_groups_probed.len())
+        } else {
+            kex.pq_groups_accepted.join(", ")
+        };
+        lines.push(format!("    {:<16}{}", "PQ accepted", accepted));
+    }
+    match kex.pq_kex_supported {
+        Some(true) => lines.push(format!(
+            "    {:<16}{} {} Server completes a post-quantum key exchange",
+            "PQ key exchange",
+            pal.risk_tag(Risk::Safe),
+            pal.risk_icon(Risk::Safe),
+        )),
+        Some(false) => lines.push(format!(
+            "    {:<16}{} {} No ML-KEM group accepted \u{2014} harvest-now-decrypt-later exposure",
+            "PQ key exchange",
+            pal.risk_tag(Risk::Crit),
+            pal.risk_icon(Risk::Crit),
+        )),
+        None => {}
+    }
+    lines.join("\n")
+}
+
+fn render_chain(pal: &Palette, chain: &[CertAnalysis]) -> String {
+    let mut lines = vec![render_section(pal, "CERTIFICATE CHAIN")];
+    for (i, cert) in chain.iter().enumerate() {
+        lines.push(format!("\n  [{}] {}", i + 1, cert.subject));
+        lines.push(format!("      Issuer:  {}", cert.issuer));
+        lines.push(format!("      Expires: {}", cert.not_after));
+        lines.push(render_component(pal, &cert.key_risk));
+        lines.push(render_component(pal, &cert.sig_risk));
+    }
+    lines.join("\n")
+}
+
+fn render_ssh(pal: &Palette, ssh: &SshAnalysis) -> String {
+    let mut lines = vec![
+        render_section(pal, "SSH ALGORITHMS"),
+        format!("  Server:    {}", ssh.banner),
+    ];
+    for (title, items) in [
+        ("Key exchange (the client picks the first it shares)", &ssh.kex),
+        ("Host keys", &ssh.host_keys),
+        ("Encryption", &ssh.ciphers),
+    ] {
+        lines.push(format!("\n  {}{}{}", pal.bold(), title, pal.reset()));
+        for c in items {
+            lines.push(format!(
+                "    {:<46}{} {} {}",
+                c.value,
+                pal.risk_tag(c.assessment.level),
+                pal.risk_icon(c.assessment.level),
+                c.assessment.reason,
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_legacy(pal: &Palette, legacy: &[String]) -> String {
+    let mut lines = vec![render_section(pal, "WEAK TODAY (NOT ONLY AGAINST QUANTUM)")];
+    for item in legacy {
+        lines.push(format!(
+            "  {} {} {}",
+            pal.risk_tag(Risk::High),
+            pal.risk_icon(Risk::High),
+            item
+        ));
+    }
+    lines.join("\n")
+}
+
 fn render_certificate(pal: &Palette, cert: &CertAnalysis) -> String {
     let mut lines = vec![
         render_section(pal, "CERTIFICATE"),
@@ -275,9 +376,17 @@ fn render_summary(pal: &Palette, analysis: &Analysis) -> String {
         bump(&mut counts, ca.encryption.assessment.level);
         bump(&mut counts, ca.mac.assessment.level);
     }
-    if let Some(cert) = &analysis.cert_analysis {
+    for cert in analysis.cert_analysis.iter().chain(&analysis.chain) {
         bump(&mut counts, cert.key_risk.assessment.level);
         bump(&mut counts, cert.sig_risk.assessment.level);
+    }
+    if let Some(sig) = &analysis.handshake_signature {
+        bump(&mut counts, sig.assessment.level);
+    }
+    if let Some(ssh) = &analysis.ssh {
+        for c in ssh.kex.iter().chain(&ssh.host_keys).chain(&ssh.ciphers) {
+            bump(&mut counts, c.assessment.level);
+        }
     }
 
     let parts: Vec<String> = Risk::iter()
@@ -322,11 +431,13 @@ pub fn report_text(analysis: &Analysis, color: Option<bool>) -> String {
 
     let mut sections: Vec<String> = vec![render_header(&pal, analysis)];
 
-    if analysis.protocols.is_empty() && analysis.cipher_analyses.is_empty() {
+    if analysis.protocols.is_empty() && analysis.cipher_analyses.is_empty() && analysis.ssh.is_none() {
         sections.push(format!(
-            "{}\n  {}Could not establish any TLS connection to the target.{}",
+            "{}\n  {}Could not establish any {} connection to the target.{}",
             render_section(&pal, "CONNECTION FAILED"),
             pal.risk_escape(Risk::Crit),
+            if analysis.service == "ssh" { "SSH" } else { "TLS" },
+            
             pal.reset()
         ));
         sections.push(String::new());
@@ -339,8 +450,24 @@ pub fn report_text(analysis: &Analysis, color: Option<bool>) -> String {
     if !analysis.cipher_analyses.is_empty() {
         sections.push(render_ciphers(&pal, &analysis.cipher_analyses));
     }
+    if analysis.key_exchange.pq_kex_supported.is_some() && analysis.ssh.is_none() {
+        sections.push(render_key_exchange(&pal, &analysis.key_exchange));
+    }
+    if let Some(ssh) = &analysis.ssh {
+        sections.push(render_ssh(&pal, ssh));
+    }
     if let Some(cert) = &analysis.cert_analysis {
-        sections.push(render_certificate(&pal, cert));
+        let mut section = render_certificate(&pal, cert);
+        if let Some(sig) = &analysis.handshake_signature {
+            section.push_str(&format!("\n  {}", render_component(&pal, sig).trim_start()));
+        }
+        sections.push(section);
+    }
+    if !analysis.chain.is_empty() {
+        sections.push(render_chain(&pal, &analysis.chain));
+    }
+    if !analysis.legacy.is_empty() {
+        sections.push(render_legacy(&pal, &analysis.legacy));
     }
     sections.push(render_summary(&pal, analysis));
     sections.push(render_recommendations(&pal, &analysis.recommendations));
@@ -379,8 +506,16 @@ mod tests {
             scan_time: "2024-01-01 00:00:00 UTC".to_string(),
             protocols,
             cipher_analyses,
+            service: "tls".to_string(),
+            key_exchange: Default::default(),
             cert_analysis,
+            chain: vec![],
+            handshake_signature: None,
+            ssh: None,
+            legacy: vec![],
             recommendations,
+            kex_verdict: None,
+            auth_verdict: None,
             overall_risk: overall,
         }
     }

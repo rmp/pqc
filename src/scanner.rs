@@ -5,10 +5,90 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use openssl::pkey::Id as PKeyId;
-use openssl::ssl::{Ssl, SslContext, SslMethod, SslStream, SslVerifyMode, SslVersion};
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_int, c_void};
 
-use crate::models::{CertInfo, CipherInfo, ScanResult};
+use foreign_types::ForeignTypeRef;
+use openssl::pkey::Id as PKeyId;
+use openssl::ssl::{Ssl, SslContext, SslMethod, SslRef, SslStream, SslVerifyMode, SslVersion};
+
+use crate::models::{CertInfo, CipherInfo, KexInfo, ScanResult};
+
+extern "C" {
+    /// Name of the key-exchange group negotiated on this connection
+    /// (OpenSSL 3.2+). Not wrapped by the `openssl` crate.
+    fn SSL_get0_group_name(ssl: *mut openssl_sys::SSL) -> *const c_char;
+}
+
+/// `SSL_get0_peer_signature_name()` is a macro over `SSL_ctrl` with this
+/// command (OpenSSL 3.5+); older libraries return 0 for an unknown command.
+const SSL_CTRL_GET_PEER_SIGNATURE_NAME: c_int = 141;
+
+/// STARTTLS application protocols understood by `--starttls` and URL schemes.
+pub const STARTTLS_PROTOCOLS: &[&str] = &["smtp", "imap", "pop3", "ftp", "ldap", "postgres"];
+
+/// Everything read from one completed handshake with default client settings.
+pub struct Handshake {
+    pub cipher: Option<CipherInfo>,
+    pub certificate: Option<openssl::x509::X509>,
+    /// Certificates sent after the leaf.
+    pub chain: Vec<CertInfo>,
+    pub group: Option<String>,
+    pub peer_signature: Option<String>,
+}
+
+/// Post-quantum TLS 1.3 groups offered to the server one at a time.
+/// Hybrids first (what browsers and CDNs deploy), then pure ML-KEM.
+pub const PQ_GROUPS: &[&str] = &[
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024",
+    "MLKEM768",
+    "MLKEM1024",
+];
+
+/// True if an OpenSSL group name denotes an ML-KEM (hybrid or pure) group.
+pub fn is_pq_group(name: &str) -> bool {
+    name.to_uppercase().contains("MLKEM")
+}
+
+fn peer_signature_name(ssl: &SslRef) -> Option<String> {
+    let mut ptr: *const c_char = std::ptr::null();
+    // SAFETY: `ssl` is a live SSL object and `ptr` is a valid out-pointer; on
+    // success OpenSSL stores a static NUL-terminated string in it.
+    let ok = unsafe {
+        openssl_sys::SSL_ctrl(
+            ssl.as_ptr(),
+            SSL_CTRL_GET_PEER_SIGNATURE_NAME,
+            0,
+            &mut ptr as *mut *const c_char as *mut c_void,
+        )
+    };
+    if ok != 1 || ptr.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn negotiated_group(ssl: &SslRef) -> Option<String> {
+    // SAFETY: `ssl` is a live SSL object; the returned pointer is either NULL
+    // or a static NUL-terminated string owned by OpenSSL.
+    let ptr = unsafe { SSL_get0_group_name(ssl.as_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // TLS protocol version table
@@ -67,6 +147,16 @@ fn make_ssl_context(
     cipher_list: Option<&str>,
     ciphersuites: Option<&str>,
 ) -> Result<openssl::ssl::SslContext, openssl::error::ErrorStack> {
+    make_ssl_context_with_groups(version, cipher_list, ciphersuites, None)
+}
+
+/// As `make_ssl_context`, optionally restricting the key-exchange groups offered.
+fn make_ssl_context_with_groups(
+    version: Option<SslVersion>,
+    cipher_list: Option<&str>,
+    ciphersuites: Option<&str>,
+    groups: Option<&str>,
+) -> Result<openssl::ssl::SslContext, openssl::error::ErrorStack> {
     let mut builder = SslContext::builder(SslMethod::tls_client())?;
     builder.set_verify(SslVerifyMode::NONE);
 
@@ -80,6 +170,10 @@ fn make_ssl_context(
     }
     if let Some(suites) = ciphersuites {
         let _ = builder.set_ciphersuites(suites);
+    }
+    if let Some(g) = groups {
+        // An unknown group must fail the probe rather than fall back to defaults.
+        builder.set_groups_list(g)?;
     }
 
     Ok(builder.build())
@@ -126,6 +220,8 @@ fn do_starttls(tcp: &mut TcpStream, host: &str, proto: &str) -> io::Result<()> {
         "imap" => starttls_imap(tcp),
         "pop3" => starttls_pop3(tcp),
         "ftp" => starttls_ftp(tcp),
+        "ldap" => starttls_ldap(tcp),
+        "postgres" => starttls_postgres(tcp),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unknown STARTTLS protocol: {}", other),
@@ -133,12 +229,106 @@ fn do_starttls(tcp: &mut TcpStream, host: &str, proto: &str) -> io::Result<()> {
     }
 }
 
-fn starttls_smtp(tcp: &mut TcpStream, hostname: &str) -> io::Result<()> {
-    recv_bytes(tcp)?; // banner
-    tcp.write_all(format!("EHLO {}\r\n", hostname).as_bytes())?;
-    recv_bytes(tcp)?; // EHLO response
-    tcp.write_all(b"STARTTLS\r\n")?;
+/// True once `buf` ends with the last line of an SMTP reply: a line whose
+/// three-digit code is followed by a space rather than a hyphen (RFC 5321 4.2).
+fn smtp_reply_complete(buf: &[u8]) -> bool {
+    if !buf.ends_with(b"\n") {
+        return false;
+    }
+    let body = &buf[..buf.len() - 1];
+    let start = body.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let line = &body[start..];
+    line.len() >= 3
+        && line[..3].iter().all(u8::is_ascii_digit)
+        && line.get(3).map_or(true, |&b| b == b' ' || b == b'\r')
+}
+
+/// Read one complete, possibly multi-line, SMTP reply. A reply may arrive in
+/// several TCP segments, so a single read is not enough.
+fn recv_smtp_reply(tcp: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    while !smtp_reply_complete(&buf) {
+        let chunk = recv_bytes(tcp)?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed during SMTP reply",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+        if buf.len() > 64 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "SMTP reply too long"));
+        }
+    }
+    Ok(buf)
+}
+
+/// LDAP StartTLS (RFC 4511 4.14): an ExtendedRequest, message ID 1, carrying
+/// the OID 1.3.6.1.4.1.1466.20037.
+const LDAP_STARTTLS_REQUEST: &[u8] = b"\x30\x1d\x02\x01\x01\x77\x18\x80\x161.3.6.1.4.1.1466.20037";
+
+/// Skip a BER length field starting at `pos`; returns the index after it.
+fn skip_ber_length(buf: &[u8], pos: usize) -> Option<usize> {
+    let first = *buf.get(pos)?;
+    if first & 0x80 == 0 {
+        Some(pos + 1)
+    } else {
+        Some(pos + 1 + (first & 0x7f) as usize)
+    }
+}
+
+/// True if `resp` is an LDAP ExtendedResponse whose resultCode is success:
+/// SEQUENCE { messageID INTEGER 1, [APPLICATION 24] { ENUMERATED 0, ... } }.
+fn ldap_starttls_accepted(resp: &[u8]) -> bool {
+    let check = || -> Option<bool> {
+        if *resp.first()? != 0x30 {
+            return Some(false);
+        }
+        let pos = skip_ber_length(resp, 1)?;
+        if resp.get(pos..pos + 3)? != [0x02, 0x01, 0x01] || *resp.get(pos + 3)? != 0x78 {
+            return Some(false);
+        }
+        let pos = skip_ber_length(resp, pos + 4)?;
+        Some(resp.get(pos..pos + 3)? == [0x0a, 0x01, 0x00])
+    };
+    check().unwrap_or(false)
+}
+
+fn starttls_ldap(tcp: &mut TcpStream) -> io::Result<()> {
+    tcp.write_all(LDAP_STARTTLS_REQUEST)?;
     let resp = recv_bytes(tcp)?;
+    if !ldap_starttls_accepted(&resp) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "server rejected LDAP StartTLS",
+        ));
+    }
+    Ok(())
+}
+
+/// PostgreSQL SSLRequest: length 8, request code 80877103. The server answers
+/// with the single byte `S` if it will speak TLS.
+const POSTGRES_SSL_REQUEST: &[u8] = &[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+fn starttls_postgres(tcp: &mut TcpStream) -> io::Result<()> {
+    tcp.write_all(POSTGRES_SSL_REQUEST)?;
+    let mut answer = [0u8; 1];
+    tcp.read_exact(&mut answer)?;
+    if answer[0] != b'S' {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "server does not accept TLS (SSLRequest refused)",
+        ));
+    }
+    Ok(())
+}
+
+fn starttls_smtp(tcp: &mut TcpStream, hostname: &str) -> io::Result<()> {
+    recv_smtp_reply(tcp)?; // banner
+    tcp.write_all(format!("EHLO {}\r\n", hostname).as_bytes())?;
+    recv_smtp_reply(tcp)?; // EHLO response
+    tcp.write_all(b"STARTTLS\r\n")?;
+    let resp = recv_smtp_reply(tcp)?;
     if !resp.starts_with(b"220") {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -305,24 +495,105 @@ pub fn get_negotiated(
     timeout: Duration,
     starttls: Option<&str>,
 ) -> (Option<CipherInfo>, Option<openssl::x509::X509>) {
-    let ctx = match make_ssl_context(None, None, None) {
-        Ok(c) => c,
-        Err(_) => return (None, None),
-    };
+    let (cipher, cert, _group) = get_negotiated_with_group(host, port, timeout, starttls);
+    (cipher, cert)
+}
 
-    let stream = match tls_connect(&ctx, host, port, timeout, starttls) {
-        Ok(s) => s,
-        Err(_) => return (None, None),
-    };
+/// Offer each post-quantum group on its own over TLS 1.3 and record which
+/// ones the server completes a handshake with.
+pub fn probe_pq_groups(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    starttls: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut probed = Vec::new();
+    let mut accepted = Vec::new();
 
-    let cipher = stream.ssl().current_cipher().map(|c| CipherInfo {
+    for &group in PQ_GROUPS {
+        let ctx = match make_ssl_context_with_groups(
+            Some(SslVersion::TLS1_3),
+            None,
+            None,
+            Some(group),
+        ) {
+            Ok(c) => c,
+            Err(_) => continue, // local OpenSSL build lacks this group
+        };
+        probed.push(group.to_string());
+        if let Ok(stream) = tls_connect(&ctx, host, port, timeout, starttls) {
+            let got = negotiated_group(stream.ssl());
+            if got.as_deref().map(is_pq_group).unwrap_or(false) {
+                accepted.push(group.to_string());
+            }
+        }
+    }
+
+    (probed, accepted)
+}
+
+/// As `get_negotiated`, also returning the negotiated key-exchange group.
+pub fn get_negotiated_with_group(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    starttls: Option<&str>,
+) -> (
+    Option<CipherInfo>,
+    Option<openssl::x509::X509>,
+    Option<String>,
+) {
+    match handshake(host, port, timeout, starttls) {
+        Some(h) => (h.cipher, h.certificate, h.group),
+        None => (None, None, None),
+    }
+}
+
+/// Complete one handshake with default client settings and read everything
+/// the connection exposes: cipher, certificate chain, group, signature scheme.
+pub fn handshake(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    starttls: Option<&str>,
+) -> Option<Handshake> {
+    let ctx = make_ssl_context(None, None, None).ok()?;
+    let stream = tls_connect(&ctx, host, port, timeout, starttls).ok()?;
+    let ssl = stream.ssl();
+
+    let cipher = ssl.current_cipher().map(|c| CipherInfo {
         name: c.name().to_string(),
         protocol: c.version().to_string(),
         bits: c.bits().secret as u32, // effective (secret) bits
     });
-    let cert = stream.ssl().peer_certificate();
+    let certificate = ssl.peer_certificate();
 
-    (cipher, cert)
+    // On the client side the chain starts with the leaf; keep only what follows.
+    let leaf_der = certificate.as_ref().and_then(|c| c.to_der().ok());
+    let chain = ssl
+        .peer_cert_chain()
+        .map(|stack| {
+            stack
+                .iter()
+                .filter(|c| c.to_der().ok() != leaf_der)
+                .filter_map(|c| {
+                    let owned = c.to_owned();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        parse_certificate(&owned)
+                    }))
+                    .ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(Handshake {
+        cipher,
+        certificate,
+        chain,
+        group: negotiated_group(ssl),
+        peer_signature: peer_signature_name(ssl),
+    })
 }
 
 /// Enumerate all cipher suites accepted by the server using an exclusion loop.
@@ -417,6 +688,7 @@ pub fn scan(
     let mut result = ScanResult {
         host: host.to_string(),
         port,
+        service: "tls".to_string(),
         ..Default::default()
     };
 
@@ -429,8 +701,24 @@ pub fn scan(
     }
 
     // Negotiated cipher + certificate
-    let (negotiated, cert_obj) = get_negotiated(host, port, timeout, starttls);
-    result.negotiated = negotiated;
+    let mut cert_obj = None;
+    if let Some(h) = handshake(host, port, timeout, starttls) {
+        result.negotiated = h.cipher;
+        result.kex.negotiated_group = h.group;
+        result.chain = h.chain;
+        result.peer_signature = h.peer_signature;
+        cert_obj = h.certificate;
+    }
+
+    // Post-quantum group probe (ML-KEM groups exist only in TLS 1.3)
+    if result.protocols.get("TLSv1.3").copied().unwrap_or(false) {
+        let (probed, accepted) = probe_pq_groups(host, port, timeout, starttls);
+        result.kex = KexInfo {
+            negotiated_group: result.kex.negotiated_group.take(),
+            pq_groups_probed: probed,
+            pq_groups_accepted: accepted,
+        };
+    }
 
     if let Some(cert) = cert_obj {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_certificate(&cert))) {
@@ -447,4 +735,85 @@ pub fn scan(
     }
 
     result
+}
+
+/// Probe an SSH server: read its identification string and algorithm lists.
+pub fn scan_ssh(host: &str, port: u16, timeout: Duration) -> ScanResult {
+    let mut result = ScanResult {
+        host: host.to_string(),
+        port,
+        service: "ssh".to_string(),
+        ..Default::default()
+    };
+    match crate::ssh::probe(host, port, timeout) {
+        Ok(info) => result.ssh = Some(info),
+        Err(e) => result.errors.push(format!("SSH probe failed: {}", e)),
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pq_group_names() {
+        assert!(is_pq_group("X25519MLKEM768"));
+        assert!(is_pq_group("mlkem1024"));
+        assert!(!is_pq_group("x25519"));
+        assert!(!is_pq_group("secp384r1"));
+    }
+
+    #[test]
+    fn smtp_single_line_reply() {
+        assert!(smtp_reply_complete(b"220 mail.example.com ESMTP\r\n"));
+        assert!(smtp_reply_complete(b"220\r\n"));
+    }
+
+    #[test]
+    fn smtp_multi_line_reply_waits_for_last_line() {
+        assert!(!smtp_reply_complete(b"250-mail.example.com\r\n250-PIPELINING\r\n"));
+        assert!(smtp_reply_complete(b"250-mail.example.com\r\n250-PIPELINING\r\n250 STARTTLS\r\n"));
+    }
+
+    #[test]
+    fn smtp_partial_segment_is_incomplete() {
+        assert!(!smtp_reply_complete(b""));
+        assert!(!smtp_reply_complete(b"220 mail.exam"));
+        assert!(!smtp_reply_complete(b"250-first\r\n250 sec"));
+    }
+
+    #[test]
+    fn ldap_request_is_well_formed() {
+        // SEQUENCE length covers the rest; the OID is 22 bytes.
+        assert_eq!(LDAP_STARTTLS_REQUEST.len(), 2 + LDAP_STARTTLS_REQUEST[1] as usize);
+        assert_eq!(LDAP_STARTTLS_REQUEST[8] as usize, "1.3.6.1.4.1.1466.20037".len());
+        assert!(LDAP_STARTTLS_REQUEST.ends_with(b"1.3.6.1.4.1.1466.20037"));
+    }
+
+    #[test]
+    fn ldap_success_and_refusal() {
+        // ExtendedResponse, resultCode success(0), empty matchedDN and message
+        let ok = [0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00];
+        // resultCode protocolError(2)
+        let refused = [0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x02, 0x04, 0x00, 0x04, 0x00];
+        assert!(ldap_starttls_accepted(&ok));
+        assert!(!ldap_starttls_accepted(&refused));
+        assert!(!ldap_starttls_accepted(b""));
+        assert!(!ldap_starttls_accepted(b"220 not ldap\r\n"));
+    }
+
+    #[test]
+    fn postgres_request_bytes() {
+        assert_eq!(u32::from_be_bytes([0, 0, 0, 8]) as usize, POSTGRES_SSL_REQUEST.len());
+        assert_eq!(
+            u32::from_be_bytes([
+                POSTGRES_SSL_REQUEST[4],
+                POSTGRES_SSL_REQUEST[5],
+                POSTGRES_SSL_REQUEST[6],
+                POSTGRES_SSL_REQUEST[7]
+            ]),
+            80877103
+        );
+    }
 }

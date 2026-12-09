@@ -2,7 +2,7 @@
 name = "pqc"
 version = "0.1.0"
 edition = "2021"
-description = "Post-Quantum Cryptography analyzer for TLS/SSL services"
+description = "Post-Quantum Cryptography analyzer for TLS and SSH services"
 
 [lib]
 name = "pqc"
@@ -17,6 +17,9 @@ clap = { version = "4", features = ["derive"] }
 # vendored compiles OpenSSL from source — portable binary, no system headers needed.
 # Remove the feature flag if you prefer to link against the system OpenSSL.
 openssl = { version = "0.10", features = ["vendored"] }
+# Direct FFI for the negotiated TLS 1.3 group (not exposed by the safe wrapper).
+openssl-sys = "0.9"
+foreign-types = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["clock"] }
